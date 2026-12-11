@@ -579,7 +579,7 @@ export function SettingsPage() {
                 <CredentialInput
                   id="daraja-callback-base-url"
                   label="Public Callback Base URL Override (optional — fixes ais-dev / localhost PENDING callbacks)"
-                  hint="Paste a public HTTPS URL without Google login/IAP (e.g., your deployed Cloud Run URL https://your-service.run.app or an ngrok/cloudflared tunnel). Overrides APP_URL for all Daraja webhooks."
+                  hint="Paste a public HTTPS URL without Google login/IAP (e.g., your deployed Cloud Run URL https://your-service.run.app). Overrides APP_URL for all Daraja webhooks."
                   value={callbackBaseUrl}
                   onChange={setCallbackBaseUrl}
                   placeholder="https://your-deployed-service.run.app"
@@ -789,7 +789,8 @@ export function SettingsPage() {
                 Active Safaricom Callback Endpoints ({targetEnv})
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Clean HTTPS paths automatically sent in Daraja payloads (compliant with Safaricom URL keyword rules).
+                Clean HTTPS paths automatically sent in Daraja payloads
+                {readiness?.callbackBaseUrlSource ? ` · Source: ${readiness.callbackBaseUrlSource}` : ''}.
               </p>
             </div>
             <button
