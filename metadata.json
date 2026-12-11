@@ -1,0 +1,6 @@
+{
+  "name": "DarajaPay Ops — M-Pesa Payment Operations System",
+  "description": "Enterprise M-Pesa Daraja payment gateway and financial operations console supporting STK Push & Query, C2B/B2C with Hakikisha, Pull Reconciliation, Account Balance, Reversals, and Bill Manager.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
