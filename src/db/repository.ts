@@ -13,6 +13,15 @@ export type DarajaEnvironment = 'sandbox' | 'production';
 export type UserRole = 'admin' | 'operator';
 export type TxCategory = 'STK_PUSH' | 'C2B' | 'B2C';
 export type TxStatus = 'PENDING' | 'COMPLETED' | 'FAILED' | 'TIMEOUT' | 'REVERSED';
+export type AutoQueryStatus =
+  | 'IDLE'
+  | 'SCHEDULED'
+  | 'QUERYING'
+  | 'COMPLETED_TERMINAL'
+  | 'COMPLETED_BY_CALLBACK'
+  | 'EXHAUSTED'
+  | 'CANCELLED'
+  | 'STOPPED_ERROR';
 export type HakikishaType = 'C2B_ACCOUNT' | 'B2C_RECIPIENT';
 export type ApiDomain =
   | 'OAUTH'
@@ -82,6 +91,14 @@ export interface MpesaTransactionRecord {
   rawRequest: unknown;
   rawCallback: unknown;
   transTime: string | null;
+  autoQueryEnabled: boolean;
+  autoQueryIntervalSec: number;
+  autoQueryRetries: number;
+  autoQueryMaxRetries: number;
+  autoQueryStatus: AutoQueryStatus;
+  autoQueryNextRunAt: string | null;
+  autoQueryLastAttemptAt: string | null;
+  autoQueryLastError: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -108,7 +125,7 @@ export interface PullReconciliationRecord {
   recoveredCount: number;
   discrepancyCount: number;
   pulledPayload: unknown;
-  status: 'RUNNING' | 'COMPLETED' | 'FAILED';
+  status: 'RUNNING' | 'COMPLETED' | 'FAILED' | 'NO_RECORDS';
   createdAt: string;
 }
 
@@ -192,6 +209,7 @@ export interface DarajaSettingsRecord {
   initiatorPasswordEnc: string | null;
   certPem: string | null;
   billManagerKeyEnc: string | null;
+  callbackBaseUrl: string | null;
   updatedBy: number | null;
   updatedAt: string;
 }
@@ -200,7 +218,7 @@ const isPostgresConfigured = (): boolean => Boolean(process.env['DATABASE_URL']?
 
 let pgPool: NeonPool | null = null;
 let pgDb: ReturnType<typeof drizzle<typeof schema>> | null = null;
-let pgInitialized = false;
+let pgInitPromise: Promise<void> | null = null;
 
 let sqliteDb: DatabaseSync | null = null;
 
@@ -232,13 +250,14 @@ async function getPg() {
     });
     pgDb = drizzle(pgPool, { schema });
   }
-  if (!pgInitialized) {
-    const directConn = process.env['DIRECT_DATABASE_URL']?.trim();
-    const ddlPool = directConn
-      ? new NeonPool({ connectionString: directConn, max: 1, connectionTimeoutMillis: 15000 })
-      : pgPool;
-    try {
-      await ddlPool.query(`
+  if (!pgInitPromise) {
+    pgInitPromise = (async () => {
+      const directConn = process.env['DIRECT_DATABASE_URL']?.trim();
+      const ddlPool = directConn
+        ? new NeonPool({ connectionString: directConn, max: 1, connectionTimeoutMillis: 15000 })
+        : pgPool!;
+      try {
+        await ddlPool.query(`
       CREATE TABLE IF NOT EXISTS users (
         id SERIAL PRIMARY KEY,
         email TEXT NOT NULL UNIQUE,
@@ -283,9 +302,25 @@ async function getPg() {
         raw_request JSONB,
         raw_callback JSONB,
         trans_time TEXT,
+        auto_query_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+        auto_query_interval_sec INTEGER NOT NULL DEFAULT 10,
+        auto_query_retries INTEGER NOT NULL DEFAULT 0,
+        auto_query_max_retries INTEGER NOT NULL DEFAULT 3,
+        auto_query_status TEXT NOT NULL DEFAULT 'IDLE',
+        auto_query_next_run_at TIMESTAMP,
+        auto_query_last_attempt_at TIMESTAMP,
+        auto_query_last_error TEXT,
         created_at TIMESTAMP NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMP NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE mpesa_transactions ADD COLUMN IF NOT EXISTS auto_query_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE mpesa_transactions ADD COLUMN IF NOT EXISTS auto_query_interval_sec INTEGER NOT NULL DEFAULT 10;
+      ALTER TABLE mpesa_transactions ADD COLUMN IF NOT EXISTS auto_query_retries INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE mpesa_transactions ADD COLUMN IF NOT EXISTS auto_query_max_retries INTEGER NOT NULL DEFAULT 3;
+      ALTER TABLE mpesa_transactions ADD COLUMN IF NOT EXISTS auto_query_status TEXT NOT NULL DEFAULT 'IDLE';
+      ALTER TABLE mpesa_transactions ADD COLUMN IF NOT EXISTS auto_query_next_run_at TIMESTAMP;
+      ALTER TABLE mpesa_transactions ADD COLUMN IF NOT EXISTS auto_query_last_attempt_at TIMESTAMP;
+      ALTER TABLE mpesa_transactions ADD COLUMN IF NOT EXISTS auto_query_last_error TEXT;
       CREATE TABLE IF NOT EXISTS hakikisha_registry (
         id SERIAL PRIMARY KEY,
         lookup_type TEXT NOT NULL,
@@ -387,17 +422,23 @@ async function getPg() {
         initiator_password_enc TEXT,
         cert_pem TEXT,
         bill_manager_key_enc TEXT,
+        callback_base_url TEXT,
         updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
         updated_at TIMESTAMP NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE daraja_settings ADD COLUMN IF NOT EXISTS callback_base_url TEXT;
     `);
-      pgInitialized = true;
-    } finally {
-      if (directConn) {
-        await ddlPool.end();
+      } finally {
+        if (directConn) {
+          await ddlPool.end();
+        }
       }
-    }
+    })().catch((err) => {
+      pgInitPromise = null;
+      throw err;
+    });
   }
+  await pgInitPromise;
   return pgDb;
 }
 
@@ -455,6 +496,14 @@ function getSqlite(): DatabaseSync {
         raw_request TEXT,
         raw_callback TEXT,
         trans_time TEXT,
+        auto_query_enabled INTEGER NOT NULL DEFAULT 0,
+        auto_query_interval_sec INTEGER NOT NULL DEFAULT 10,
+        auto_query_retries INTEGER NOT NULL DEFAULT 0,
+        auto_query_max_retries INTEGER NOT NULL DEFAULT 3,
+        auto_query_status TEXT NOT NULL DEFAULT 'IDLE',
+        auto_query_next_run_at TEXT,
+        auto_query_last_attempt_at TEXT,
+        auto_query_last_error TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
@@ -559,10 +608,37 @@ function getSqlite(): DatabaseSync {
         initiator_password_enc TEXT,
         cert_pem TEXT,
         bill_manager_key_enc TEXT,
+        callback_base_url TEXT,
         updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
     `);
+
+    const existingCols = new Set(
+      (sqliteDb.prepare(`PRAGMA table_info(mpesa_transactions)`).all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    const migrations: Array<[string, string]> = [
+      ['auto_query_enabled', 'INTEGER NOT NULL DEFAULT 0'],
+      ['auto_query_interval_sec', 'INTEGER NOT NULL DEFAULT 10'],
+      ['auto_query_retries', 'INTEGER NOT NULL DEFAULT 0'],
+      ['auto_query_max_retries', 'INTEGER NOT NULL DEFAULT 3'],
+      ['auto_query_status', "TEXT NOT NULL DEFAULT 'IDLE'"],
+      ['auto_query_next_run_at', 'TEXT'],
+      ['auto_query_last_attempt_at', 'TEXT'],
+      ['auto_query_last_error', 'TEXT'],
+    ];
+    for (const [col, def] of migrations) {
+      if (!existingCols.has(col)) {
+        sqliteDb.exec(`ALTER TABLE mpesa_transactions ADD COLUMN ${col} ${def}`);
+      }
+    }
+
+    const existingSettingsCols = new Set(
+      (sqliteDb.prepare(`PRAGMA table_info(daraja_settings)`).all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!existingSettingsCols.has('callback_base_url')) {
+      sqliteDb.exec(`ALTER TABLE daraja_settings ADD COLUMN callback_base_url TEXT`);
+    }
   }
   return sqliteDb;
 }
@@ -593,6 +669,20 @@ function mapSqliteUser(row: Record<string, unknown>): UserRecord {
   };
 }
 
+function mapPgTx(row: typeof schema.mpesaTransactions.$inferSelect): MpesaTransactionRecord {
+  return {
+    ...row,
+    txCategory: row.txCategory as TxCategory,
+    environment: row.environment as DarajaEnvironment,
+    status: row.status as TxStatus,
+    autoQueryStatus: (row.autoQueryStatus as AutoQueryStatus) ?? 'IDLE',
+    autoQueryNextRunAt: toIso(row.autoQueryNextRunAt),
+    autoQueryLastAttemptAt: toIso(row.autoQueryLastAttemptAt),
+    createdAt: toIso(row.createdAt)!,
+    updatedAt: toIso(row.updatedAt)!,
+  };
+}
+
 function mapSqliteTx(row: Record<string, unknown>): MpesaTransactionRecord {
   return {
     id: Number(row['id']),
@@ -617,6 +707,14 @@ function mapSqliteTx(row: Record<string, unknown>): MpesaTransactionRecord {
     rawRequest: safeJsonParse(row['raw_request']),
     rawCallback: safeJsonParse(row['raw_callback']),
     transTime: (row['trans_time'] as string | null) ?? null,
+    autoQueryEnabled: Boolean(row['auto_query_enabled']),
+    autoQueryIntervalSec: row['auto_query_interval_sec'] != null ? Number(row['auto_query_interval_sec']) : 10,
+    autoQueryRetries: row['auto_query_retries'] != null ? Number(row['auto_query_retries']) : 0,
+    autoQueryMaxRetries: row['auto_query_max_retries'] != null ? Number(row['auto_query_max_retries']) : 3,
+    autoQueryStatus: ((row['auto_query_status'] as AutoQueryStatus) ?? 'IDLE'),
+    autoQueryNextRunAt: (row['auto_query_next_run_at'] as string | null) ?? null,
+    autoQueryLastAttemptAt: (row['auto_query_last_attempt_at'] as string | null) ?? null,
+    autoQueryLastError: (row['auto_query_last_error'] as string | null) ?? null,
     createdAt: String(row['created_at']),
     updatedAt: String(row['updated_at']),
   };
@@ -994,14 +1092,7 @@ export const dbRepo = {
           transTime: input.transTime ?? null,
         })
         .returning();
-      return {
-        ...row,
-        txCategory: row.txCategory as TxCategory,
-        environment: row.environment as DarajaEnvironment,
-        status: row.status as TxStatus,
-        createdAt: toIso(row.createdAt)!,
-        updatedAt: toIso(row.updatedAt)!,
-      };
+      return mapPgTx(row);
     }
     const db = getSqlite();
     const now = new Date().toISOString();
@@ -1046,6 +1137,47 @@ export const dbRepo = {
     return mapSqliteTx(created);
   },
 
+  async getTransactionByCheckoutId(checkoutRequestId: string): Promise<MpesaTransactionRecord | null> {
+    if (isPostgresConfigured()) {
+      const db = await getPg();
+      const [row] = await db
+        .select()
+        .from(schema.mpesaTransactions)
+        .where(eq(schema.mpesaTransactions.checkoutRequestId, checkoutRequestId))
+        .limit(1);
+      return row ? mapPgTx(row) : null;
+    }
+    const db = getSqlite();
+    const row = db
+      .prepare('SELECT * FROM mpesa_transactions WHERE checkout_request_id = ? LIMIT 1')
+      .get(checkoutRequestId) as Record<string, unknown> | undefined;
+    return row ? mapSqliteTx(row) : null;
+  },
+
+  async listActiveAutoQueryTransactions(): Promise<MpesaTransactionRecord[]> {
+    if (isPostgresConfigured()) {
+      const db = await getPg();
+      const rows = await db
+        .select()
+        .from(schema.mpesaTransactions)
+        .where(
+          and(
+            eq(schema.mpesaTransactions.txCategory, 'STK_PUSH'),
+            eq(schema.mpesaTransactions.status, 'PENDING'),
+            eq(schema.mpesaTransactions.autoQueryEnabled, true),
+          ),
+        );
+      return rows.map(mapPgTx);
+    }
+    const db = getSqlite();
+    const rows = db
+      .prepare(
+        `SELECT * FROM mpesa_transactions WHERE tx_category = 'STK_PUSH' AND status = 'PENDING' AND auto_query_enabled = 1`,
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map(mapSqliteTx);
+  },
+
   async updateTransactionByCheckoutId(
     checkoutRequestId: string,
     patch: Partial<{
@@ -1055,6 +1187,14 @@ export const dbRepo = {
       resultDesc: string | null;
       rawCallback: unknown;
       transTime: string | null;
+      autoQueryEnabled: boolean;
+      autoQueryIntervalSec: number;
+      autoQueryRetries: number;
+      autoQueryMaxRetries: number;
+      autoQueryStatus: AutoQueryStatus;
+      autoQueryNextRunAt: Date | null;
+      autoQueryLastAttemptAt: Date | null;
+      autoQueryLastError: string | null;
     }>,
   ): Promise<MpesaTransactionRecord | null> {
     if (isPostgresConfigured()) {
@@ -1064,19 +1204,11 @@ export const dbRepo = {
         .set({ ...patch, updatedAt: new Date() })
         .where(eq(schema.mpesaTransactions.checkoutRequestId, checkoutRequestId))
         .returning();
-      if (!row) return null;
-      return {
-        ...row,
-        txCategory: row.txCategory as TxCategory,
-        environment: row.environment as DarajaEnvironment,
-        status: row.status as TxStatus,
-        createdAt: toIso(row.createdAt)!,
-        updatedAt: toIso(row.updatedAt)!,
-      };
+      return row ? mapPgTx(row) : null;
     }
     const db = getSqlite();
     const sets: string[] = [];
-    const params: (string | null)[] = [];
+    const params: (string | number | null)[] = [];
     if (patch.status !== undefined) {
       sets.push('status = ?');
       params.push(patch.status);
@@ -1100,6 +1232,38 @@ export const dbRepo = {
     if (patch.transTime !== undefined) {
       sets.push('trans_time = ?');
       params.push(patch.transTime);
+    }
+    if (patch.autoQueryEnabled !== undefined) {
+      sets.push('auto_query_enabled = ?');
+      params.push(patch.autoQueryEnabled ? 1 : 0);
+    }
+    if (patch.autoQueryIntervalSec !== undefined) {
+      sets.push('auto_query_interval_sec = ?');
+      params.push(patch.autoQueryIntervalSec);
+    }
+    if (patch.autoQueryRetries !== undefined) {
+      sets.push('auto_query_retries = ?');
+      params.push(patch.autoQueryRetries);
+    }
+    if (patch.autoQueryMaxRetries !== undefined) {
+      sets.push('auto_query_max_retries = ?');
+      params.push(patch.autoQueryMaxRetries);
+    }
+    if (patch.autoQueryStatus !== undefined) {
+      sets.push('auto_query_status = ?');
+      params.push(patch.autoQueryStatus);
+    }
+    if (patch.autoQueryNextRunAt !== undefined) {
+      sets.push('auto_query_next_run_at = ?');
+      params.push(patch.autoQueryNextRunAt ? patch.autoQueryNextRunAt.toISOString() : null);
+    }
+    if (patch.autoQueryLastAttemptAt !== undefined) {
+      sets.push('auto_query_last_attempt_at = ?');
+      params.push(patch.autoQueryLastAttemptAt ? patch.autoQueryLastAttemptAt.toISOString() : null);
+    }
+    if (patch.autoQueryLastError !== undefined) {
+      sets.push('auto_query_last_error = ?');
+      params.push(patch.autoQueryLastError);
     }
     sets.push('updated_at = ?');
     params.push(new Date().toISOString());
@@ -1145,15 +1309,7 @@ export const dbRepo = {
         .set({ ...patch, updatedAt: new Date() })
         .where(whereClause)
         .returning();
-      if (!row) return null;
-      return {
-        ...row,
-        txCategory: row.txCategory as TxCategory,
-        environment: row.environment as DarajaEnvironment,
-        status: row.status as TxStatus,
-        createdAt: toIso(row.createdAt)!,
-        updatedAt: toIso(row.updatedAt)!,
-      };
+      return row ? mapPgTx(row) : null;
     }
     const db = getSqlite();
     const sets: string[] = [];
@@ -1226,15 +1382,7 @@ export const dbRepo = {
         .from(schema.mpesaTransactions)
         .where(eq(schema.mpesaTransactions.mpesaReceiptNumber, receipt))
         .limit(1);
-      if (!row) return null;
-      return {
-        ...row,
-        txCategory: row.txCategory as TxCategory,
-        environment: row.environment as DarajaEnvironment,
-        status: row.status as TxStatus,
-        createdAt: toIso(row.createdAt)!,
-        updatedAt: toIso(row.updatedAt)!,
-      };
+      return row ? mapPgTx(row) : null;
     }
     const db = getSqlite();
     const row = db
@@ -1266,14 +1414,7 @@ export const dbRepo = {
             .from(schema.mpesaTransactions)
             .orderBy(desc(schema.mpesaTransactions.createdAt))
             .limit(lim);
-      return rows.map((row) => ({
-        ...row,
-        txCategory: row.txCategory as TxCategory,
-        environment: row.environment as DarajaEnvironment,
-        status: row.status as TxStatus,
-        createdAt: toIso(row.createdAt)!,
-        updatedAt: toIso(row.updatedAt)!,
-      }));
+      return rows.map(mapPgTx);
     }
     const db = getSqlite();
     const where: string[] = [];
@@ -1446,7 +1587,7 @@ export const dbRepo = {
     recoveredCount: number;
     discrepancyCount: number;
     pulledPayload: unknown;
-    status: 'RUNNING' | 'COMPLETED' | 'FAILED';
+    status: 'RUNNING' | 'COMPLETED' | 'FAILED' | 'NO_RECORDS';
   }): Promise<PullReconciliationRecord> {
     if (isPostgresConfigured()) {
       const db = await getPg();
@@ -1454,7 +1595,7 @@ export const dbRepo = {
       return {
         ...row,
         environment: row.environment as DarajaEnvironment,
-        status: row.status as 'RUNNING' | 'COMPLETED' | 'FAILED',
+        status: row.status as PullReconciliationRecord['status'],
         createdAt: toIso(row.createdAt)!,
       };
     }
@@ -1496,7 +1637,7 @@ export const dbRepo = {
       recoveredCount: Number(row['recovered_count']),
       discrepancyCount: Number(row['discrepancy_count']),
       pulledPayload: safeJsonParse(row['pulled_payload']),
-      status: row['status'] as 'RUNNING' | 'COMPLETED' | 'FAILED',
+      status: row['status'] as PullReconciliationRecord['status'],
       createdAt: String(row['created_at']),
     };
   },
@@ -1519,7 +1660,7 @@ export const dbRepo = {
       return rows.map((r) => ({
         ...r,
         environment: r.environment as DarajaEnvironment,
-        status: r.status as 'RUNNING' | 'COMPLETED' | 'FAILED',
+        status: r.status as PullReconciliationRecord['status'],
         createdAt: toIso(r.createdAt)!,
       }));
     }
@@ -1544,7 +1685,7 @@ export const dbRepo = {
       recoveredCount: Number(row['recovered_count']),
       discrepancyCount: Number(row['discrepancy_count']),
       pulledPayload: safeJsonParse(row['pulled_payload']),
-      status: row['status'] as 'RUNNING' | 'COMPLETED' | 'FAILED',
+      status: row['status'] as PullReconciliationRecord['status'],
       createdAt: String(row['created_at']),
     }));
   },
@@ -1741,6 +1882,8 @@ export const dbRepo = {
     conversationId?: string | null;
     originatorConversationId?: string | null;
     status?: 'PENDING' | 'COMPLETED' | 'FAILED';
+    resultCode?: string | null;
+    resultDesc?: string | null;
     rawCallback?: unknown;
   }): Promise<ReversalRecord> {
     if (isPostgresConfigured()) {
@@ -1757,6 +1900,8 @@ export const dbRepo = {
           conversationId: input.conversationId ?? null,
           originatorConversationId: input.originatorConversationId ?? null,
           status: input.status ?? 'PENDING',
+          resultCode: input.resultCode ?? null,
+          resultDesc: input.resultDesc ?? null,
           rawCallback: input.rawCallback ?? null,
         })
         .returning();
@@ -1774,8 +1919,8 @@ export const dbRepo = {
       .prepare(
         `INSERT INTO reversals (
           user_id, environment, transaction_id, amount, receiver_party, remarks,
-          conversation_id, originator_conversation_id, status, raw_callback, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          conversation_id, originator_conversation_id, status, result_code, result_desc, raw_callback, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.userId,
@@ -1787,6 +1932,8 @@ export const dbRepo = {
         input.conversationId ?? null,
         input.originatorConversationId ?? null,
         input.status ?? 'PENDING',
+        input.resultCode ?? null,
+        input.resultDesc ?? null,
         input.rawCallback ? JSON.stringify(input.rawCallback) : null,
         now,
         now,
@@ -2242,6 +2389,19 @@ export const dbRepo = {
     db.prepare('UPDATE daraja_error_logs SET resolved = 1 WHERE id = ?').run(id);
   },
 
+  async resolveAllErrorLogs(environment: DarajaEnvironment): Promise<void> {
+    if (isPostgresConfigured()) {
+      const db = await getPg();
+      await db
+        .update(schema.darajaErrorLogs)
+        .set({ resolved: true })
+        .where(and(eq(schema.darajaErrorLogs.environment, environment), eq(schema.darajaErrorLogs.resolved, false)));
+      return;
+    }
+    const db = getSqlite();
+    db.prepare('UPDATE daraja_error_logs SET resolved = 1 WHERE environment = ? AND resolved = 0').run(environment);
+  },
+
   async getDarajaSettings(environment: DarajaEnvironment): Promise<DarajaSettingsRecord | null> {
     if (isPostgresConfigured()) {
       const db = await getPg();
@@ -2274,6 +2434,7 @@ export const dbRepo = {
       initiatorPasswordEnc: (row['initiator_password_enc'] as string | null) ?? null,
       certPem: (row['cert_pem'] as string | null) ?? null,
       billManagerKeyEnc: (row['bill_manager_key_enc'] as string | null) ?? null,
+      callbackBaseUrl: (row['callback_base_url'] as string | null) ?? null,
       updatedBy: row['updated_by'] != null ? Number(row['updated_by']) : null,
       updatedAt: String(row['updated_at']),
     };
@@ -2291,6 +2452,7 @@ export const dbRepo = {
       initiatorPasswordEnc: string | null;
       certPem: string | null;
       billManagerKeyEnc: string | null;
+      callbackBaseUrl: string | null;
     }>,
     updatedBy: number | null = null,
   ): Promise<DarajaSettingsRecord> {
@@ -2312,6 +2474,7 @@ export const dbRepo = {
       certPem: patch.certPem !== undefined ? patch.certPem : existing?.certPem ?? null,
       billManagerKeyEnc:
         patch.billManagerKeyEnc !== undefined ? patch.billManagerKeyEnc : existing?.billManagerKeyEnc ?? null,
+      callbackBaseUrl: patch.callbackBaseUrl !== undefined ? patch.callbackBaseUrl : existing?.callbackBaseUrl ?? null,
     };
 
     if (isPostgresConfigured()) {
@@ -2346,8 +2509,8 @@ export const dbRepo = {
       `INSERT INTO daraja_settings (
         environment, shortcode, consumer_key_enc, consumer_secret_enc, passkey_enc,
         initiator_name, security_credential_enc, initiator_password_enc, cert_pem,
-        bill_manager_key_enc, updated_by, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        bill_manager_key_enc, callback_base_url, updated_by, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(environment) DO UPDATE SET
         shortcode = excluded.shortcode,
         consumer_key_enc = excluded.consumer_key_enc,
@@ -2358,6 +2521,7 @@ export const dbRepo = {
         initiator_password_enc = excluded.initiator_password_enc,
         cert_pem = excluded.cert_pem,
         bill_manager_key_enc = excluded.bill_manager_key_enc,
+        callback_base_url = excluded.callback_base_url,
         updated_by = excluded.updated_by,
         updated_at = excluded.updated_at`,
     ).run(
@@ -2371,6 +2535,7 @@ export const dbRepo = {
       merged.initiatorPasswordEnc,
       merged.certPem,
       merged.billManagerKeyEnc,
+      merged.callbackBaseUrl,
       resolvedUpdatedBy,
       now,
     );

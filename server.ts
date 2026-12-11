@@ -23,9 +23,18 @@ import {
   getDarajaReadiness,
   getMaskedDarajaSettings,
   normalizeKenyanPhone,
+  notePublicOrigin,
+  resolveWebhookBaseUrl,
+  testCallbackReachability,
 } from './src/server/daraja.ts';
 import { encryptDarajaSecret } from './src/server/darajaCrypto.ts';
 import { getCorrelationId, getRequestContext, requestContextMiddleware } from './src/server/requestContext.ts';
+import {
+  DEFAULT_STK_AUTO_QUERY_INTERVAL_SEC,
+  MAX_STK_AUTO_QUERY_INTERVAL_SEC,
+  MIN_STK_AUTO_QUERY_INTERVAL_SEC,
+  stkAutoQueryService,
+} from './src/server/stkAutoQuery.ts';
 
 const PORT = 3000;
 const app = express();
@@ -37,6 +46,7 @@ app.use(
   helmet({
     contentSecurityPolicy: false,
     crossOriginEmbedderPolicy: false,
+    xFrameOptions: false,
   }),
 );
 
@@ -46,24 +56,32 @@ const allowedOrigins = new Set<string>([
   getAppBaseUrl(),
 ]);
 
+const LOCAL_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?$/;
+
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (!origin || allowedOrigins.has(origin)) {
+      if (!origin || allowedOrigins.has(origin) || LOCAL_ORIGIN_RE.test(origin) || origin.endsWith('.run.app')) {
         callback(null, true);
         return;
       }
-      if (origin.endsWith('.run.app')) {
-        callback(null, true);
-        return;
-      }
-      callback(new Error('CORS origin not allowed'));
+      callback(null, false);
     },
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'X-Trace-Id', 'X-Tracing-Id'],
     exposedHeaders: ['X-Request-Id', 'X-Trace-Id'],
   }),
 );
+
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#059669"/><path d="M16 6l8 3.5v6c0 5-3.4 9.2-8 10.5-4.6-1.3-8-5.5-8-10.5v-6L16 6z" fill="none" stroke="#fff" stroke-width="2.2" stroke-linejoin="round"/><path d="M12.5 16l2.3 2.3 4.7-4.8" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+app.get('/favicon.svg', (_req: Request, res: Response) => {
+  res.type('image/svg+xml').setHeader('Cache-Control', 'public, max-age=86400').send(FAVICON_SVG);
+});
+
+app.get('/favicon.ico', (_req: Request, res: Response) => {
+  res.type('image/svg+xml').setHeader('Cache-Control', 'public, max-age=86400').send(FAVICON_SVG);
+});
 
 app.use(express.json({ limit: '1mb' }));
 
@@ -72,6 +90,18 @@ const envSchema = z.enum(['sandbox', 'production']).default('sandbox');
 function parseEnvironment(raw: unknown): DarajaEnvironment {
   return raw === 'production' ? 'production' : 'sandbox';
 }
+
+function getRequestOrigin(req: Request): string | null {
+  const host = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0]?.trim();
+  if (!host) return null;
+  const proto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0]?.trim();
+  return `${proto}://${host}`;
+}
+
+app.use((req: Request, _res: Response, next) => {
+  notePublicOrigin(getRequestOrigin(req));
+  next();
+});
 
 function handleApiError(res: Response, error: unknown, fallbackMessage: string): void {
   const ctx = getRequestContext();
@@ -303,6 +333,10 @@ app.patch('/api/users/:id', requireAuth, requireAdmin, async (req: AuthRequest, 
       res.status(400).json({ error: 'You cannot deactivate your own active admin account' });
       return;
     }
+    if (id === req.authUser!.id && body.role && body.role !== 'admin') {
+      res.status(400).json({ error: 'You cannot remove administrator privileges from your own account' });
+      return;
+    }
     const patch: Parameters<typeof dbRepo.updateUser>[1] = {};
     if (body.role !== undefined) patch.role = body.role;
     if (body.isActive !== undefined) patch.isActive = body.isActive;
@@ -354,7 +388,7 @@ app.get('/api/daraja/status', requireAuth, async (req: AuthRequest, res: Respons
   try {
     const environment = parseEnvironment(req.query['env']);
     res.json({
-      readiness: await getDarajaReadiness(environment),
+      readiness: await getDarajaReadiness(environment, undefined, getRequestOrigin(req)),
       databaseEngine: dbRepo.getEngineName(),
     });
   } catch (error) {
@@ -366,7 +400,7 @@ app.get('/api/daraja/settings', requireAuth, requireAdmin, async (req: AuthReque
   try {
     const environment = parseEnvironment(req.query['env']);
     res.json({
-      settings: await getMaskedDarajaSettings(environment),
+      settings: await getMaskedDarajaSettings(environment, getRequestOrigin(req)),
       databaseEngine: dbRepo.getEngineName(),
     });
   } catch (error) {
@@ -387,6 +421,7 @@ app.put('/api/daraja/settings', requireAuth, requireAdmin, async (req: AuthReque
       initiatorPassword: z.string().max(512).optional(),
       certPem: z.string().max(16384).optional(),
       billManagerKey: z.string().max(512).optional(),
+      callbackBaseUrl: z.string().max(512).optional(),
       clearFields: z
         .array(
           z.enum([
@@ -399,6 +434,7 @@ app.put('/api/daraja/settings', requireAuth, requireAdmin, async (req: AuthReque
             'initiatorPassword',
             'certPem',
             'billManagerKey',
+            'callbackBaseUrl',
           ]),
         )
         .optional(),
@@ -413,6 +449,20 @@ app.put('/api/daraja/settings', requireAuth, requireAdmin, async (req: AuthReque
         res.status(400).json({
           error: 'Public certificate must be a valid PEM-encoded X.509 certificate or public key.',
         });
+        return;
+      }
+    }
+
+    if (body.callbackBaseUrl?.trim()) {
+      const candidate = body.callbackBaseUrl.trim();
+      try {
+        const parsedUrl = new URL(candidate);
+        if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+          res.status(400).json({ error: 'Callback Base URL must start with https:// (or http:// for local tunnels).' });
+          return;
+        }
+      } catch {
+        res.status(400).json({ error: 'Callback Base URL must be a valid URL (e.g., https://your-service.run.app).' });
         return;
       }
     }
@@ -446,11 +496,14 @@ app.put('/api/daraja/settings', requireAuth, requireAdmin, async (req: AuthReque
     if (clearSet.has('billManagerKey')) patch.billManagerKeyEnc = null;
     else if (body.billManagerKey?.trim()) patch.billManagerKeyEnc = encryptDarajaSecret(body.billManagerKey);
 
+    if (clearSet.has('callbackBaseUrl')) patch.callbackBaseUrl = null;
+    else if (body.callbackBaseUrl?.trim()) patch.callbackBaseUrl = body.callbackBaseUrl.trim().replace(/\/+$/, '');
+
     await dbRepo.upsertDarajaSettings(body.environment, patch, req.authUser!.id);
     clearTokenCache(body.environment);
 
     res.json({
-      settings: await getMaskedDarajaSettings(body.environment),
+      settings: await getMaskedDarajaSettings(body.environment, getRequestOrigin(req)),
       databaseEngine: dbRepo.getEngineName(),
     });
   } catch (error) {
@@ -464,7 +517,7 @@ app.delete('/api/daraja/settings/:env', requireAuth, requireAdmin, async (req: A
     await dbRepo.deleteDarajaSettings(environment);
     clearTokenCache(environment);
     res.json({
-      settings: await getMaskedDarajaSettings(environment),
+      settings: await getMaskedDarajaSettings(environment, getRequestOrigin(req)),
       databaseEngine: dbRepo.getEngineName(),
     });
   } catch (error) {
@@ -481,6 +534,24 @@ app.post('/api/daraja/settings/test', requireAuth, requireAdmin, async (req: Aut
     res.json(result);
   } catch (error) {
     handleApiError(res, error, 'Safaricom OAuth test failed');
+  }
+});
+
+app.post('/api/mpesa/callbacks/test-reachability', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const schema = z.object({
+      environment: envSchema,
+      baseUrl: z.string().max(512).optional(),
+    });
+    const body = schema.parse(req.body);
+    const settingsRow = await dbRepo.getDarajaSettings(body.environment);
+    const resolved = body.baseUrl?.trim()
+      ? { baseUrl: body.baseUrl.trim().replace(/\/+$/, '') }
+      : resolveWebhookBaseUrl(settingsRow?.callbackBaseUrl, getRequestOrigin(req));
+    const result = await testCallbackReachability(resolved.baseUrl, body.environment);
+    res.json(result);
+  } catch (error) {
+    handleApiError(res, error, 'Failed to test callback URL reachability');
   }
 });
 
@@ -530,6 +601,8 @@ app.get('/api/dashboard/summary', requireAuth, async (req: AuthRequest, res: Res
 
     const cashflowSeries = Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
 
+    const sortedErrors = [...errors.filter((e) => !e.resolved), ...errors.filter((e) => e.resolved)];
+
     res.json({
       kpis: {
         totalCollected,
@@ -546,7 +619,7 @@ app.get('/api/dashboard/summary', requireAuth, async (req: AuthRequest, res: Res
       latestBalance: latestCompletedBalance,
       cashflowSeries,
       recentTransactions: transactions.slice(0, 12),
-      recentErrors: errors.slice(0, 10),
+      recentErrors: sortedErrors.slice(0, 10),
     });
   } catch (error) {
     handleApiError(res, error, 'Failed to load dashboard summary');
@@ -573,6 +646,16 @@ app.get('/api/daraja/errors', requireAuth, async (req: AuthRequest, res: Respons
     res.json({ errors });
   } catch (error) {
     handleApiError(res, error, 'Failed to load error logs');
+  }
+});
+
+app.post('/api/daraja/errors/resolve-all', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const environment = parseEnvironment(req.query['env'] ?? req.body?.['environment']);
+    await dbRepo.resolveAllErrorLogs(environment);
+    res.json({ ok: true });
+  } catch (error) {
+    handleApiError(res, error, 'Failed to resolve all error logs');
   }
 });
 
@@ -604,22 +687,30 @@ app.post('/api/mpesa/stk/push', requireAuth, async (req: AuthRequest, res: Respo
       transactionDesc: z.string().min(1).max(30).default('Payment'),
       transactionType: z.enum(['CustomerPayBillOnline', 'CustomerBuyGoodsOnline']).default('CustomerPayBillOnline'),
       partyB: z.string().optional(),
+      businessShortCode: z.string().max(32).optional(),
+      autoQuery: z.boolean().default(true),
+      autoQueryIntervalSec: z.coerce
+        .number()
+        .int()
+        .min(MIN_STK_AUTO_QUERY_INTERVAL_SEC)
+        .max(MAX_STK_AUTO_QUERY_INTERVAL_SEC)
+        .default(DEFAULT_STK_AUTO_QUERY_INTERVAL_SEC),
     });
     const body = schema.parse(req.body);
-    const { cfg, payload, response } = await darajaClient.stkPush(body);
+    const { businessShortCode, payload, response } = await darajaClient.stkPush(body);
 
     const checkoutRequestId = (response['CheckoutRequestID'] as string) || null;
     const merchantRequestId = (response['MerchantRequestID'] as string) || null;
     const responseCode = String(response['ResponseCode'] ?? '');
 
-    const tx = await dbRepo.createTransaction({
+    let tx = await dbRepo.createTransaction({
       userId: req.authUser!.id,
       txCategory: 'STK_PUSH',
       environment: body.environment,
       merchantRequestId,
       checkoutRequestId,
       phoneNumber: normalizeKenyanPhone(body.phoneNumber),
-      shortcode: cfg.shortcode,
+      shortcode: businessShortCode,
       accountReference: body.accountReference,
       commandId: body.transactionType,
       amount: body.amount.toFixed(2),
@@ -629,6 +720,15 @@ app.post('/api/mpesa/stk/push', requireAuth, async (req: AuthRequest, res: Respo
       rawRequest: payload,
       rawCallback: response,
     });
+
+    if (responseCode === '0' && checkoutRequestId && body.autoQuery) {
+      const scheduled = await stkAutoQueryService.scheduleAutoQuery(
+        checkoutRequestId,
+        body.autoQueryIntervalSec,
+        { resetRetries: true },
+      );
+      if (scheduled) tx = scheduled;
+    }
 
     res.status(201).json({ transaction: tx, darajaResponse: response });
   } catch (error) {
@@ -643,24 +743,95 @@ app.post('/api/mpesa/stk/query', requireAuth, async (req: AuthRequest, res: Resp
       checkoutRequestId: z.string().min(5),
     });
     const body = schema.parse(req.body);
-    const { response } = await darajaClient.stkQuery(body);
-
-    const resultCode = response['ResultCode'] !== undefined ? String(response['ResultCode']) : null;
-    const resultDesc = (response['ResultDesc'] as string) || (response['ResponseDescription'] as string) || null;
-    let status: 'PENDING' | 'COMPLETED' | 'FAILED' | undefined;
-    if (resultCode === '0') status = 'COMPLETED';
-    else if (resultCode !== null && resultCode !== '') status = 'FAILED';
-
-    const updated = await dbRepo.updateTransactionByCheckoutId(body.checkoutRequestId, {
-      status,
-      resultCode,
-      resultDesc,
-      rawCallback: response,
+    const existing = await dbRepo.getTransactionByCheckoutId(body.checkoutRequestId);
+    const { response, outcome } = await darajaClient.stkQuery({
+      ...body,
+      businessShortCode: existing?.shortcode || undefined,
     });
 
-    res.json({ transaction: updated, darajaResponse: response });
+    const hasCallbackPayload = Boolean(
+      existing?.rawCallback &&
+        typeof existing.rawCallback === 'object' &&
+        'Body' in (existing.rawCallback as Record<string, unknown>),
+    );
+
+    let updated = null;
+    if (outcome.state !== 'PENDING') {
+      await stkAutoQueryService.cancelAutoQuery(body.checkoutRequestId, 'COMPLETED_TERMINAL');
+      updated = await dbRepo.updateTransactionByCheckoutId(body.checkoutRequestId, {
+        status: existing?.status === 'REVERSED' ? 'REVERSED' : outcome.state,
+        resultCode: outcome.resultCode ?? existing?.resultCode ?? null,
+        resultDesc: outcome.resultDesc ?? existing?.resultDesc ?? null,
+        rawCallback: hasCallbackPayload ? existing!.rawCallback : response,
+        autoQueryEnabled: false,
+        autoQueryStatus:
+          existing?.autoQueryStatus === 'COMPLETED_BY_CALLBACK' ? 'COMPLETED_BY_CALLBACK' : 'COMPLETED_TERMINAL',
+        autoQueryNextRunAt: null,
+        autoQueryLastError: null,
+      });
+    } else {
+      updated = await dbRepo.updateTransactionByCheckoutId(body.checkoutRequestId, {
+        resultCode: outcome.resultCode ?? undefined,
+        resultDesc: outcome.resultDesc ?? undefined,
+        rawCallback: hasCallbackPayload ? existing!.rawCallback : response,
+      });
+    }
+
+    res.json({
+      transaction: updated,
+      darajaResponse: response,
+      pending: outcome.state === 'PENDING',
+    });
   } catch (error) {
     handleApiError(res, error, 'Failed to query STK transaction status');
+  }
+});
+
+app.post('/api/mpesa/stk/auto-query/start', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const schema = z.object({
+      checkoutRequestId: z.string().min(5),
+      intervalSec: z.coerce
+        .number()
+        .int()
+        .min(MIN_STK_AUTO_QUERY_INTERVAL_SEC)
+        .max(MAX_STK_AUTO_QUERY_INTERVAL_SEC)
+        .default(DEFAULT_STK_AUTO_QUERY_INTERVAL_SEC),
+    });
+    const body = schema.parse(req.body);
+    const existing = await dbRepo.getTransactionByCheckoutId(body.checkoutRequestId);
+    if (!existing || existing.txCategory !== 'STK_PUSH') {
+      res.status(404).json({ error: 'STK Push transaction not found for CheckoutRequestID' });
+      return;
+    }
+    if (existing.status !== 'PENDING') {
+      res.status(409).json({ error: `Transaction is already ${existing.status} and does not require polling.` });
+      return;
+    }
+
+    const updated = await stkAutoQueryService.scheduleAutoQuery(body.checkoutRequestId, body.intervalSec, {
+      resetRetries: true,
+    });
+    res.json({ transaction: updated });
+  } catch (error) {
+    handleApiError(res, error, 'Failed to start automated STK status query');
+  }
+});
+
+app.post('/api/mpesa/stk/auto-query/cancel', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const schema = z.object({
+      checkoutRequestId: z.string().min(5),
+    });
+    const body = schema.parse(req.body);
+    const updated = await stkAutoQueryService.cancelAutoQuery(body.checkoutRequestId, 'CANCELLED');
+    if (!updated) {
+      res.status(404).json({ error: 'STK Push transaction not found' });
+      return;
+    }
+    res.json({ transaction: updated });
+  } catch (error) {
+    handleApiError(res, error, 'Failed to cancel automated STK status query');
   }
 });
 
@@ -849,53 +1020,50 @@ app.post('/api/mpesa/pull/query', requireAuth, async (req: AuthRequest, res: Res
     });
     const body = schema.parse(req.body);
     const { cfg, response } = await darajaClient.pullQuery(body);
+    const queriedShortcode = body.shortCode?.trim() || cfg.shortcode;
 
-    // Reconcile pulled items against local ledger if Safaricom returns Response array
-    const rawList = Array.isArray(response['Response'])
-      ? (response['Response'] as Record<string, unknown>[])
-      : Array.isArray(response['transactions'])
-        ? (response['transactions'] as Record<string, unknown>[])
-        : [];
+    const rawList = extractPullItems(response);
 
     let matchedCount = 0;
     let recoveredCount = 0;
     let discrepancyCount = 0;
 
     for (const item of rawList) {
-      const receipt = String(item['transactionId'] ?? item['TransID'] ?? '');
-      const amountVal = Number(item['amount'] ?? item['TransAmount'] ?? 0);
-      if (!receipt) continue;
+      const parsed = parsePullItem(item);
+      if (!parsed.receipt) continue;
 
-      const existing = await dbRepo.getTransactionByReceipt(receipt);
+      const existing = await dbRepo.getTransactionByReceipt(parsed.receipt);
       if (!existing) {
         await dbRepo.createTransaction({
           userId: req.authUser!.id,
           txCategory: 'C2B',
           environment: body.environment,
-          mpesaReceiptNumber: receipt,
-          phoneNumber: String(item['msisdn'] ?? item['MSISDN'] ?? 'UNKNOWN'),
-          shortcode: cfg.shortcode,
-          accountReference: String(item['billRefNumber'] ?? item['BillRefNumber'] ?? ''),
-          commandId: String(item['transactiontype'] ?? item['TransactionType'] ?? 'PullRecovered'),
-          amount: amountVal.toFixed(2),
+          mpesaReceiptNumber: parsed.receipt,
+          phoneNumber: parsed.phoneNumber,
+          shortcode: queriedShortcode,
+          accountReference: parsed.accountReference,
+          commandId: parsed.commandId,
+          amount: parsed.amount.toFixed(2),
           status: 'COMPLETED',
           resultCode: '0',
           resultDesc: 'Recovered via Pull Transactions API',
+          hakikishaAccountName: parsed.senderName,
           rawCallback: item,
-          transTime: String(item['trxDate'] ?? item['TransTime'] ?? ''),
+          transTime: parsed.transTime,
         });
         recoveredCount += 1;
-      } else if (Math.abs(Number(existing.amount) - amountVal) > 0.01) {
+      } else if (Math.abs(Number(existing.amount) - parsed.amount) > 0.01) {
         discrepancyCount += 1;
       } else {
         matchedCount += 1;
       }
     }
 
+    const responseCode = String(response['ResponseCode'] ?? '');
     const run = await dbRepo.createPullReconciliation({
       userId: req.authUser!.id,
       environment: body.environment,
-      shortcode: body.shortCode?.trim() || cfg.shortcode,
+      shortcode: queriedShortcode,
       startDate: body.startDate,
       endDate: body.endDate,
       totalPulled: rawList.length,
@@ -903,7 +1071,7 @@ app.post('/api/mpesa/pull/query', requireAuth, async (req: AuthRequest, res: Res
       recoveredCount,
       discrepancyCount,
       pulledPayload: response,
-      status: 'COMPLETED',
+      status: responseCode === '1001' && rawList.length === 0 ? 'NO_RECORDS' : 'COMPLETED',
     });
 
     res.status(201).json({ run, darajaResponse: response });
@@ -926,12 +1094,12 @@ app.post('/api/mpesa/balance/query', requireAuth, async (req: AuthRequest, res: 
   try {
     const schema = z.object({
       environment: envSchema,
-      identifierType: z.string().default('4'),
-      remarks: z.string().default('Treasury balance check'),
+      identifierType: z.enum(['1', '2', '4']).default('4'),
+      remarks: z.string().min(1).max(100).default('Treasury balance check'),
       partyA: z.string().optional(),
     });
     const body = schema.parse(req.body);
-    const { cfg, response } = await darajaClient.accountBalance(body);
+    const { cfg, payload, response } = await darajaClient.accountBalance(body);
 
     const record = await dbRepo.createBalanceQuery({
       userId: req.authUser!.id,
@@ -940,7 +1108,10 @@ app.post('/api/mpesa/balance/query', requireAuth, async (req: AuthRequest, res: 
       conversationId: (response['ConversationID'] as string) || null,
       originatorConversationId: (response['OriginatorConversationID'] as string) || null,
       status: String(response['ResponseCode'] ?? '') === '0' ? 'PENDING' : 'FAILED',
-      rawResult: response,
+      rawResult: {
+        ...response,
+        _request: payload,
+      },
     });
 
     res.status(201).json({ balance: record, darajaResponse: response });
@@ -966,11 +1137,13 @@ app.post('/api/mpesa/reversal', requireAuth, requireAdmin, async (req: AuthReque
       transactionId: z.string().min(4).max(32),
       amount: z.coerce.number().positive(),
       receiverParty: z.string().optional(),
+      recieverIdentifierType: z.enum(['11', '4', '2', '1']).default('11'),
       remarks: z.string().min(2).max(100),
       occasion: z.string().max(100).optional(),
     });
     const body = schema.parse(req.body);
-    const { cfg, response } = await darajaClient.reverseTransaction(body);
+    const { cfg, payload, response } = await darajaClient.reverseTransaction(body);
+    const responseCode = String(response['ResponseCode'] ?? '');
 
     const reversal = await dbRepo.createReversal({
       userId: req.authUser!.id,
@@ -981,8 +1154,16 @@ app.post('/api/mpesa/reversal', requireAuth, requireAdmin, async (req: AuthReque
       remarks: body.remarks,
       conversationId: (response['ConversationID'] as string) || null,
       originatorConversationId: (response['OriginatorConversationID'] as string) || null,
-      status: String(response['ResponseCode'] ?? '') === '0' ? 'PENDING' : 'FAILED',
-      rawCallback: response,
+      status: responseCode === '0' ? 'PENDING' : 'FAILED',
+      resultCode: responseCode && responseCode !== '0' ? responseCode : null,
+      resultDesc:
+        responseCode && responseCode !== '0'
+          ? String(response['ResponseDescription'] ?? response['errorMessage'] ?? 'Reversal request rejected')
+          : null,
+      rawCallback: {
+        ...response,
+        _request: payload,
+      },
     });
 
     res.status(201).json({ reversal, darajaResponse: response });
@@ -1117,8 +1298,42 @@ function parseResultParameters(resultObj: Record<string, unknown>): Map<string, 
   return map;
 }
 
+function extractPullItems(payload: Record<string, unknown>): Record<string, unknown>[] {
+  const rawCandidate = Array.isArray(payload['Response'])
+    ? payload['Response']
+    : Array.isArray(payload['transactions'])
+      ? payload['transactions']
+      : [];
+  return (rawCandidate as unknown[])
+    .flat(2)
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)));
+}
+
+function parsePullItem(item: Record<string, unknown>) {
+  const receipt = String(item['transactionId'] ?? item['TransactionId'] ?? item['TransID'] ?? '').trim();
+  const rawAmt = Number(item['amount'] ?? item['Amount'] ?? item['TransAmount'] ?? 0);
+  const amount = Number.isFinite(rawAmt) ? rawAmt : 0;
+  const phoneNumber = String(item['msisdn'] ?? item['Msisdn'] ?? item['MSISDN'] ?? 'UNKNOWN').trim() || 'UNKNOWN';
+  const accountReference = String(
+    item['billreference'] ?? item['billRefNumber'] ?? item['BillRefNumber'] ?? '',
+  ).trim();
+  const commandId = String(
+    item['transactiontype'] ?? item['transactionType'] ?? item['TransactionType'] ?? 'PullRecovered',
+  ).trim();
+  const transTime = String(item['trxDate'] ?? item['TrxDate'] ?? item['TransTime'] ?? '').trim();
+  const senderRaw = item['sender'] ?? item['Sender'];
+  const senderName = typeof senderRaw === 'string' && senderRaw.trim() ? senderRaw.trim() : undefined;
+  const shortCode = String(item['shortCode'] ?? item['ShortCode'] ?? item['BusinessShortCode'] ?? '').trim();
+  return { receipt, amount, phoneNumber, accountReference, commandId, transTime, senderName, shortCode };
+}
+
 function createDarajaCallbackRouter(): express.Router {
   const router = express.Router({ mergeParams: true });
+
+  router.get('/ping', (req: Request, res: Response) => {
+    const env = resolveCallbackEnv(req);
+    res.json({ ok: true, service: 'daraja-callbacks', env });
+  });
 
   // 1. STK Push CallBackURL
   router.post('/stk', async (req: Request, res: Response) => {
@@ -1131,8 +1346,11 @@ function createDarajaCallbackRouter(): express.Router {
       const checkoutRequestId = String(stkCallback['CheckoutRequestID'] ?? '');
       const resultCode = String(stkCallback['ResultCode'] ?? '');
       const resultDesc = String(stkCallback['ResultDesc'] ?? '');
-      const items = ((stkCallback['CallbackMetadata'] as Record<string, unknown> | undefined)?.['Item'] ??
-        []) as Array<{ Name?: string; Value?: unknown }>;
+      const rawItems = (stkCallback['CallbackMetadata'] as Record<string, unknown> | undefined)?.['Item'];
+      const items = (Array.isArray(rawItems) ? rawItems : rawItems ? [rawItems] : []) as Array<{
+        Name?: string;
+        Value?: unknown;
+      }>;
 
       const meta = new Map<string, unknown>();
       for (const item of items) {
@@ -1143,6 +1361,7 @@ function createDarajaCallbackRouter(): express.Router {
       const transDate = meta.get('TransactionDate') ? String(meta.get('TransactionDate')) : null;
 
       if (checkoutRequestId) {
+        await stkAutoQueryService.cancelAutoQuery(checkoutRequestId, 'COMPLETED_BY_CALLBACK');
         await dbRepo.updateTransactionByCheckoutId(checkoutRequestId, {
           status: resultCode === '0' ? 'COMPLETED' : 'FAILED',
           mpesaReceiptNumber: receipt,
@@ -1150,6 +1369,10 @@ function createDarajaCallbackRouter(): express.Router {
           resultDesc,
           transTime: transDate,
           rawCallback: body,
+          autoQueryEnabled: false,
+          autoQueryStatus: 'COMPLETED_BY_CALLBACK',
+          autoQueryNextRunAt: null,
+          autoQueryLastError: null,
         });
       }
 
@@ -1240,7 +1463,7 @@ function createDarajaCallbackRouter(): express.Router {
           shortcode: String(body['BusinessShortCode'] ?? ''),
           accountReference: billRef || null,
           commandId: String(body['TransactionType'] ?? 'Pay Bill'),
-          amount: Number(body['TransAmount'] ?? 0).toFixed(2),
+          amount: (Number.isFinite(Number(body['TransAmount'] ?? 0)) ? Number(body['TransAmount'] ?? 0) : 0).toFixed(2),
           status: 'COMPLETED',
           hakikishaVerified: Boolean(hakikisha),
           hakikishaAccountName: hakikisha?.registeredName || fullName || null,
@@ -1368,10 +1591,15 @@ function createDarajaCallbackRouter(): express.Router {
       let charges: string | null = null;
       let merchant: string | null = null;
 
+      const parseNumericBalance = (raw?: string | null): string | null => {
+        const cleaned = (raw ?? '').replace(/,/g, '').trim();
+        return /^-?\d+(\.\d+)?$/.test(cleaned) ? cleaned : null;
+      };
+
       for (const part of balanceText.split('&')) {
         const cols = part.split('|');
         const acctName = (cols[0] ?? '').toLowerCase();
-        const available = cols[3] ?? cols[2] ?? null;
+        const available = parseNumericBalance(cols[3]?.trim() ? cols[3] : cols[2]);
         if (!available) continue;
         if (acctName.includes('working')) working = available;
         else if (acctName.includes('utility')) utility = available;
@@ -1538,11 +1766,7 @@ function createDarajaCallbackRouter(): express.Router {
     try {
       const env = resolveCallbackEnv(req);
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const rawList = Array.isArray(body['Response'])
-        ? (body['Response'] as Record<string, unknown>[])
-        : Array.isArray(body['transactions'])
-          ? (body['transactions'] as Record<string, unknown>[])
-          : [];
+      const rawList = extractPullItems(body);
 
       if (rawList.length > 0) {
         let matchedCount = 0;
@@ -1550,30 +1774,30 @@ function createDarajaCallbackRouter(): express.Router {
         let discrepancyCount = 0;
 
         for (const item of rawList) {
-          const receipt = String(item['transactionId'] ?? item['TransID'] ?? '');
-          const amountVal = Number(item['amount'] ?? item['TransAmount'] ?? 0);
-          if (!receipt) continue;
+          const parsed = parsePullItem(item);
+          if (!parsed.receipt) continue;
 
-          const existing = await dbRepo.getTransactionByReceipt(receipt);
+          const existing = await dbRepo.getTransactionByReceipt(parsed.receipt);
           if (!existing) {
             await dbRepo.createTransaction({
               userId: null,
               txCategory: 'C2B',
               environment: env,
-              mpesaReceiptNumber: receipt,
-              phoneNumber: String(item['msisdn'] ?? item['MSISDN'] ?? 'UNKNOWN'),
-              shortcode: String(item['shortCode'] ?? item['BusinessShortCode'] ?? ''),
-              accountReference: String(item['billRefNumber'] ?? item['BillRefNumber'] ?? ''),
-              commandId: String(item['transactiontype'] ?? item['TransactionType'] ?? 'PullCallback'),
-              amount: amountVal.toFixed(2),
+              mpesaReceiptNumber: parsed.receipt,
+              phoneNumber: parsed.phoneNumber,
+              shortcode: parsed.shortCode,
+              accountReference: parsed.accountReference,
+              commandId: parsed.commandId,
+              amount: parsed.amount.toFixed(2),
               status: 'COMPLETED',
               resultCode: '0',
               resultDesc: 'Received via Pull Transactions CallBackURL',
+              hakikishaAccountName: parsed.senderName,
               rawCallback: item,
-              transTime: String(item['trxDate'] ?? item['TransTime'] ?? ''),
+              transTime: parsed.transTime,
             });
             recoveredCount += 1;
-          } else if (Math.abs(Number(existing.amount) - amountVal) > 0.01) {
+          } else if (Math.abs(Number(existing.amount) - parsed.amount) > 0.01) {
             discrepancyCount += 1;
           } else {
             matchedCount += 1;
@@ -1581,10 +1805,11 @@ function createDarajaCallbackRouter(): express.Router {
         }
 
         const nowIso = new Date().toISOString();
+        const firstShortcode = parsePullItem(rawList[0]).shortCode;
         await dbRepo.createPullReconciliation({
           userId: null,
           environment: env,
-          shortcode: String(rawList[0]?.['shortCode'] ?? rawList[0]?.['BusinessShortCode'] ?? ''),
+          shortcode: firstShortcode,
           startDate: nowIso,
           endDate: nowIso,
           totalPulled: rawList.length,
@@ -1628,7 +1853,7 @@ async function startServer() {
 
   if (process.env['NODE_ENV'] !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1642,6 +1867,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`DarajaPay Ops server listening on http://0.0.0.0:${PORT}`);
+    void stkAutoQueryService.rehydratePendingAutoQueries();
   });
 }
 

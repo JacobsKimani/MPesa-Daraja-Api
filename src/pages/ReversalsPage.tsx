@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
+import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Eye, RotateCcw } from 'lucide-react';
+import { Eye, RotateCcw, Wifi } from 'lucide-react';
 import { StatusLabel, formatKes, formatTimestamp } from '../components/StatusLabel.tsx';
 import { api } from '../lib/api.ts';
 import { useAppStore } from '../store/useAppStore.ts';
@@ -15,14 +16,31 @@ export function ReversalsPage() {
   const [transactionId, setTransactionId] = useState('');
   const [amount, setAmount] = useState('');
   const [receiverParty, setReceiverParty] = useState('');
+  const [recieverIdentifierType, setRecieverIdentifierType] = useState<'11' | '4' | '2' | '1'>('11');
   const [remarks, setRemarks] = useState('Erroneous duplicate transaction');
   const [occasion, setOccasion] = useState('Reversal');
+  const [reachabilityStatus, setReachabilityStatus] = useState<{
+    reachable: boolean;
+    status: number | null;
+    message: string;
+  } | null>(null);
 
   const { data } = useQuery({
     queryKey: ['reversals', environment],
     queryFn: () => api.listReversals(environment),
     refetchInterval: 10_000,
   });
+
+  const { data: statusData } = useQuery({
+    queryKey: ['daraja-status', environment],
+    queryFn: () => api.getDarajaStatus(environment),
+    staleTime: 30_000,
+  });
+
+  const reversalResultUrl = statusData?.readiness?.callbackUrls?.reversalResultUrl ?? '';
+  const isCallbackLocalOrDev =
+    reversalResultUrl.startsWith('http://localhost') ||
+    reversalResultUrl.includes('ais-dev-');
 
   const reversalMutation = useMutation({
     mutationFn: () =>
@@ -31,6 +49,7 @@ export function ReversalsPage() {
         transactionId,
         amount: Number(amount),
         receiverParty: receiverParty.trim() || undefined,
+        recieverIdentifierType,
         remarks,
         occasion,
       }),
@@ -49,6 +68,17 @@ export function ReversalsPage() {
     },
   });
 
+  const reachabilityMutation = useMutation({
+    mutationFn: () => api.testCallbackReachability({ environment }),
+    onSuccess: (res) => {
+      setReachabilityStatus(res);
+      showToast(res.reachable ? 'success' : 'error', res.message);
+    },
+    onError: (err) => {
+      showToast('error', err instanceof Error ? err.message : 'Reachability check failed.');
+    },
+  });
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     reversalMutation.mutate();
@@ -63,8 +93,8 @@ export function ReversalsPage() {
         </p>
       </div>
 
-      <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 max-w-3xl">
-        <div className="flex items-center gap-2 mb-5">
+      <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 max-w-3xl space-y-5">
+        <div className="flex items-center gap-2">
           <RotateCcw className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">Request Transaction Reversal</h2>
         </div>
@@ -91,7 +121,8 @@ export function ReversalsPage() {
             <input
               type="number"
               required
-              min={1}
+              min={0.01}
+              step="0.01"
               value={amount}
               onChange={(e) => setAmount(e.target.value)}
               className="w-full px-3.5 py-2 text-sm tabular-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
@@ -112,16 +143,33 @@ export function ReversalsPage() {
           </div>
 
           <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+              RecieverIdentifierType
+            </label>
+            <select
+              value={recieverIdentifierType}
+              onChange={(e) => setRecieverIdentifierType(e.target.value as '11' | '4' | '2' | '1')}
+              className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+            >
+              <option value="11">11 — Organization ShortCode (Standard)</option>
+              <option value="4">4 — Organization ShortCode (Alt)</option>
+              <option value="2">2 — Till Number</option>
+              <option value="1">1 — MSISDN</option>
+            </select>
+          </div>
+
+          <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">Occasion</label>
             <input
               type="text"
+              maxLength={100}
               value={occasion}
               onChange={(e) => setOccasion(e.target.value)}
               className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
             />
           </div>
 
-          <div className="sm:col-span-2">
+          <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
               Reversal Reason / Remarks
             </label>
@@ -151,6 +199,55 @@ export function ReversalsPage() {
             </button>
           </div>
         </form>
+
+        {reversalResultUrl && (
+          <div
+            className={`p-3 rounded-lg border text-[11px] space-y-2 ${
+              isCallbackLocalOrDev || (reachabilityStatus && !reachabilityStatus.reachable)
+                ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 text-amber-800 dark:text-amber-200'
+                : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            <div className="font-medium">
+              {isCallbackLocalOrDev
+                ? 'Reversal ResultURL may block Safaricom (reversals will stay PENDING):'
+                : 'Active Reversal ResultURL:'}
+            </div>
+            <div className="tabular-mono break-all">{reversalResultUrl}</div>
+            {isCallbackLocalOrDev && (
+              <div>
+                Set a public HTTPS URL (without Google login/IAP) in{' '}
+                <Link to="/settings" className="underline font-semibold">
+                  M-Pesa Settings → Public Callback Base URL Override
+                </Link>{' '}
+                or deploy to Cloud Run so Safaricom can POST reversal callbacks.
+              </div>
+            )}
+            {reachabilityStatus && (
+              <div className="font-medium">
+                {reachabilityStatus.reachable ? 'Verified reachable: ' : 'Blocked: '}
+                {reachabilityStatus.message}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <button
+                type="button"
+                onClick={() => reachabilityMutation.mutate()}
+                disabled={reachabilityMutation.isPending}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-current/25 hover:bg-black/5 dark:hover:bg-white/5 font-medium"
+              >
+                <Wifi className="w-3 h-3" />
+                <span>{reachabilityMutation.isPending ? 'Testing...' : 'Test Reachability'}</span>
+              </button>
+              <Link
+                to="/settings"
+                className="inline-flex items-center px-2.5 py-1 rounded border border-current/25 hover:bg-black/5 dark:hover:bg-white/5 font-medium"
+              >
+                Open M-Pesa Settings
+              </Link>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Reversals Table */}

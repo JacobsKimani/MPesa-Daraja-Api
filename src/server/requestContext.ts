@@ -79,8 +79,9 @@ export function requestContextMiddleware(req: Request, res: Response, next: Next
 
   if (req.path.startsWith('/api/')) {
     res.on('finish', () => {
+      if (res.statusCode < 500) return;
       const authReq = req as AuthRequest;
-      console.log(
+      console.error(
         JSON.stringify({
           type: 'http_request',
           requestId,

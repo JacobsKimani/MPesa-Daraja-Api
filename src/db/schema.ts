@@ -58,6 +58,14 @@ export const mpesaTransactions = pgTable('mpesa_transactions', {
   rawRequest: jsonb('raw_request'),
   rawCallback: jsonb('raw_callback'),
   transTime: text('trans_time'),
+  autoQueryEnabled: boolean('auto_query_enabled').notNull().default(false),
+  autoQueryIntervalSec: integer('auto_query_interval_sec').notNull().default(10),
+  autoQueryRetries: integer('auto_query_retries').notNull().default(0),
+  autoQueryMaxRetries: integer('auto_query_max_retries').notNull().default(3),
+  autoQueryStatus: text('auto_query_status').notNull().default('IDLE'),
+  autoQueryNextRunAt: timestamp('auto_query_next_run_at'),
+  autoQueryLastAttemptAt: timestamp('auto_query_last_attempt_at'),
+  autoQueryLastError: text('auto_query_last_error'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -174,6 +182,7 @@ export const darajaSettings = pgTable('daraja_settings', {
   initiatorPasswordEnc: text('initiator_password_enc'),
   certPem: text('cert_pem'),
   billManagerKeyEnc: text('bill_manager_key_enc'),
+  callbackBaseUrl: text('callback_base_url'),
   updatedBy: integer('updated_by').references(() => users.id, { onDelete: 'set null' }),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });

@@ -124,6 +124,7 @@ export interface DarajaReadiness {
   environment: DarajaEnvironment;
   baseUrl: string;
   appUrlConfigured: boolean;
+  callbackBaseUrlSource?: 'database' | 'env' | 'request' | 'default';
   webhookBaseUrl: string;
   callbackUrls?: DarajaCallbackUrls;
   shortcodeMasked: string | null;
@@ -145,7 +146,10 @@ export interface SecretFieldStatus {
 export interface MaskedDarajaSettings {
   environment: DarajaEnvironment;
   shortcode: string;
+  shortcodeValue: string;
   shortcodeSource: 'database' | 'none';
+  callbackBaseUrl: string;
+  callbackBaseUrlSource: 'database' | 'env' | 'request' | 'default';
   initiatorName: string;
   initiatorNameSource: 'database' | 'none';
   certSource: 'database' | 'default_sandbox_cer' | 'none';
@@ -160,6 +164,16 @@ export interface MaskedDarajaSettings {
   updatedAt: string | null;
   readiness: DarajaReadiness;
 }
+
+export type AutoQueryStatus =
+  | 'IDLE'
+  | 'SCHEDULED'
+  | 'QUERYING'
+  | 'COMPLETED_TERMINAL'
+  | 'COMPLETED_BY_CALLBACK'
+  | 'EXHAUSTED'
+  | 'CANCELLED'
+  | 'STOPPED_ERROR';
 
 export interface MpesaTransaction {
   id: number;
@@ -184,6 +198,14 @@ export interface MpesaTransaction {
   rawRequest: unknown;
   rawCallback: unknown;
   transTime: string | null;
+  autoQueryEnabled: boolean;
+  autoQueryIntervalSec: number;
+  autoQueryRetries: number;
+  autoQueryMaxRetries: number;
+  autoQueryStatus: AutoQueryStatus;
+  autoQueryNextRunAt: string | null;
+  autoQueryLastAttemptAt: string | null;
+  autoQueryLastError: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -209,7 +231,7 @@ export interface PullReconciliationRun {
   recoveredCount: number;
   discrepancyCount: number;
   pulledPayload: unknown;
-  status: 'RUNNING' | 'COMPLETED' | 'FAILED';
+  status: 'RUNNING' | 'COMPLETED' | 'FAILED' | 'NO_RECORDS';
   createdAt: string;
 }
 
@@ -362,6 +384,7 @@ export const api = {
     initiatorPassword?: string;
     certPem?: string;
     billManagerKey?: string;
+    callbackBaseUrl?: string;
     clearFields?: string[];
   }) =>
     request<{ settings: MaskedDarajaSettings; databaseEngine: string }>('/api/daraja/settings', {
@@ -380,6 +403,18 @@ export const api = {
       body: JSON.stringify({ environment }),
     }),
 
+  testCallbackReachability: (body: { environment: DarajaEnvironment; baseUrl?: string }) =>
+    request<{
+      reachable: boolean;
+      status: number | null;
+      pingUrl: string;
+      reason: string;
+      message: string;
+    }>('/api/mpesa/callbacks/test-reachability', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
   getDashboardSummary: (env: DarajaEnvironment) =>
     request<DashboardSummary>(`/api/dashboard/summary?env=${env}`),
 
@@ -390,6 +425,8 @@ export const api = {
 
   listErrors: (env: DarajaEnvironment) => request<{ errors: DarajaErrorItem[] }>(`/api/daraja/errors?env=${env}`),
   resolveError: (id: number) => request<{ ok: boolean }>(`/api/daraja/errors/${id}/resolve`, { method: 'POST' }),
+  resolveAllErrors: (env: DarajaEnvironment) =>
+    request<{ ok: boolean }>(`/api/daraja/errors/resolve-all?env=${env}`, { method: 'POST' }),
 
   stkPush: (body: {
     environment: DarajaEnvironment;
@@ -399,6 +436,9 @@ export const api = {
     transactionDesc: string;
     transactionType: 'CustomerPayBillOnline' | 'CustomerBuyGoodsOnline';
     partyB?: string;
+    businessShortCode?: string;
+    autoQuery?: boolean;
+    autoQueryIntervalSec?: number;
   }) =>
     request<{ transaction: MpesaTransaction; darajaResponse: unknown }>('/api/mpesa/stk/push', {
       method: 'POST',
@@ -406,7 +446,22 @@ export const api = {
     }),
 
   stkQuery: (body: { environment: DarajaEnvironment; checkoutRequestId: string }) =>
-    request<{ transaction: MpesaTransaction | null; darajaResponse: unknown }>('/api/mpesa/stk/query', {
+    request<{ transaction: MpesaTransaction | null; darajaResponse: unknown; pending?: boolean }>(
+      '/api/mpesa/stk/query',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+
+  startStkAutoQuery: (body: { checkoutRequestId: string; intervalSec: number }) =>
+    request<{ transaction: MpesaTransaction | null }>('/api/mpesa/stk/auto-query/start', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  cancelStkAutoQuery: (body: { checkoutRequestId: string }) =>
+    request<{ transaction: MpesaTransaction | null }>('/api/mpesa/stk/auto-query/cancel', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -500,6 +555,7 @@ export const api = {
     transactionId: string;
     amount: number;
     receiverParty?: string;
+    recieverIdentifierType?: '11' | '4' | '2' | '1';
     remarks: string;
     occasion?: string;
   }) =>

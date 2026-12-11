@@ -1,15 +1,18 @@
 import { useState, type FormEvent } from 'react';
+import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowDownUp, Eye, RefreshCw, Wallet } from 'lucide-react';
+import { ArrowDownUp, Eye, RefreshCw, Wallet, Wifi } from 'lucide-react';
 import { StatusLabel, formatKes, formatTimestamp } from '../components/StatusLabel.tsx';
 import { api } from '../lib/api.ts';
 import { useAppStore } from '../store/useAppStore.ts';
 
 function defaultStartEnd() {
-  const now = new Date();
-  const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  // Safaricom Pull Transactions expects Africa/Nairobi (EAT, UTC+3) timestamps
+  const eatOffsetMs = 3 * 60 * 60 * 1000;
+  const nowEat = new Date(Date.now() + eatOffsetMs);
+  const yesterdayEat = new Date(nowEat.getTime() - 24 * 60 * 60 * 1000);
   const fmt = (d: Date) => d.toISOString().slice(0, 19).replace('T', ' ');
-  return { start: fmt(yesterday), end: fmt(now) };
+  return { start: fmt(yesterdayEat), end: fmt(nowEat) };
 }
 
 export function ReconciliationPage() {
@@ -27,6 +30,7 @@ export function ReconciliationPage() {
   const [offsetValue, setOffsetValue] = useState('0');
 
   const [balPartyA, setBalPartyA] = useState('');
+  const [balIdentifierType, setBalIdentifierType] = useState<'4' | '2' | '1'>('4');
   const [balRemarks, setBalRemarks] = useState('Treasury balance check');
 
   const { data: pullHistory } = useQuery({
@@ -40,6 +44,17 @@ export function ReconciliationPage() {
     refetchInterval: 10_000,
   });
 
+  const { data: statusData } = useQuery({
+    queryKey: ['daraja-status', environment],
+    queryFn: () => api.getDarajaStatus(environment),
+    staleTime: 30_000,
+  });
+
+  const balanceResultUrl = statusData?.readiness?.callbackUrls?.balanceResultUrl ?? '';
+  const isCallbackLocalOrDev =
+    balanceResultUrl.startsWith('http://localhost') ||
+    balanceResultUrl.includes('ais-dev-');
+
   const pullRegisterMutation = useMutation({
     mutationFn: () =>
       api.pullRegister({
@@ -48,7 +63,17 @@ export function ReconciliationPage() {
         shortCode: pullShortCode.trim() || undefined,
       }),
     onSuccess: (res) => {
-      showToast('success', 'Pull Transactions API registered with Safaricom.');
+      const daraja = (res.darajaResponse ?? {}) as Record<string, unknown>;
+      const respStatus = String(daraja['Response Status'] ?? daraja['ResponseCode'] ?? '');
+      const respDesc =
+        (typeof daraja['Response Description'] === 'string' && daraja['Response Description']) ||
+        (typeof daraja['ResponseMessage'] === 'string' && daraja['ResponseMessage']) ||
+        '';
+      if (respStatus && respStatus !== '200' && respStatus !== '0' && respStatus !== '1000') {
+        showToast('error', `Pull registration rejected (${respStatus}): ${respDesc || 'Invalid request'}`);
+      } else {
+        showToast('success', respDesc || 'Pull Transactions API registered with Safaricom.');
+      }
       openInspector({
         title: 'Pull Transactions Register Response',
         subtitle: `${environment.toUpperCase()} · /pulltransactions/v1/register`,
@@ -72,10 +97,17 @@ export function ReconciliationPage() {
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['pull-history', environment] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-summary', environment] });
-      showToast(
-        'success',
-        `Reconciliation complete: ${res.run.totalPulled} pulled, ${res.run.recoveredCount} recovered, ${res.run.discrepancyCount} discrepancies.`,
-      );
+      const daraja = (res.darajaResponse ?? {}) as Record<string, unknown>;
+      const respCode = String(daraja['ResponseCode'] ?? '');
+      const respMsg = typeof daraja['ResponseMessage'] === 'string' ? daraja['ResponseMessage'] : '';
+      if (respCode === '1001' && res.run.totalPulled === 0) {
+        showToast('info', respMsg || 'Safaricom returned 1001: No records found for this window/ShortCode.');
+      } else {
+        showToast(
+          'success',
+          `Reconciliation complete: ${res.run.totalPulled} pulled, ${res.run.recoveredCount} recovered, ${res.run.discrepancyCount} discrepancies.`,
+        );
+      }
     },
     onError: (err) => {
       showToast('error', err instanceof Error ? err.message : 'Pull query failed.');
@@ -86,6 +118,7 @@ export function ReconciliationPage() {
     mutationFn: () =>
       api.queryBalance({
         environment,
+        identifierType: balIdentifierType,
         partyA: balPartyA.trim() || undefined,
         remarks: balRemarks,
       }),
@@ -95,6 +128,23 @@ export function ReconciliationPage() {
     },
     onError: (err) => {
       showToast('error', err instanceof Error ? err.message : 'Account balance query failed.');
+    },
+  });
+
+  const [reachabilityStatus, setReachabilityStatus] = useState<{
+    reachable: boolean;
+    status: number | null;
+    message: string;
+  } | null>(null);
+
+  const reachabilityMutation = useMutation({
+    mutationFn: () => api.testCallbackReachability({ environment }),
+    onSuccess: (res) => {
+      setReachabilityStatus(res);
+      showToast(res.reachable ? 'success' : 'error', res.message);
+    },
+    onError: (err) => {
+      showToast('error', err instanceof Error ? err.message : 'Reachability check failed.');
     },
   });
 
@@ -128,7 +178,7 @@ export function ReconciliationPage() {
           <form onSubmit={handlePullQuery} className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Start Date (YYYY-MM-DD HH:mm:ss)
+                Start Date (EAT UTC+3: YYYY-MM-DD HH:mm:ss)
               </label>
               <input
                 type="text"
@@ -141,7 +191,7 @@ export function ReconciliationPage() {
 
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                End Date (YYYY-MM-DD HH:mm:ss)
+                End Date (EAT UTC+3: YYYY-MM-DD HH:mm:ss)
               </label>
               <input
                 type="text"
@@ -166,13 +216,13 @@ export function ReconciliationPage() {
 
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                ShortCode Override (optional)
+                ShortCode Override (Query & Registration, optional)
               </label>
               <input
                 type="text"
                 value={pullShortCode}
                 onChange={(e) => setPullShortCode(e.target.value)}
-                placeholder="Defaults to configured ShortCode"
+                placeholder="Defaults to Settings ShortCode (e.g. Store #)"
                 className="w-full px-3.5 py-2 text-xs tabular-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
               />
             </div>
@@ -238,21 +288,37 @@ export function ReconciliationPage() {
           >
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                PartyA ShortCode (optional)
+                PartyA ShortCode / Till (optional)
               </label>
               <input
                 type="text"
                 value={balPartyA}
                 onChange={(e) => setBalPartyA(e.target.value)}
-                placeholder="Defaults to ShortCode"
+                placeholder="Defaults to Settings ShortCode"
                 className="w-full px-3 py-2 text-xs tabular-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
               />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                IdentifierType
+              </label>
+              <select
+                value={balIdentifierType}
+                onChange={(e) => setBalIdentifierType(e.target.value as '4' | '2' | '1')}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+              >
+                <option value="4">4 — Organization ShortCode (Paybill / HO / Store)</option>
+                <option value="2">2 — Till Number (Buy Goods)</option>
+                <option value="1">1 — MSISDN</option>
+              </select>
             </div>
 
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Remarks</label>
               <input
                 type="text"
+                maxLength={100}
                 value={balRemarks}
                 onChange={(e) => setBalRemarks(e.target.value)}
                 className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
@@ -267,6 +333,63 @@ export function ReconciliationPage() {
               <RefreshCw className={`w-3.5 h-3.5 ${balanceMutation.isPending ? 'animate-spin' : ''}`} />
               <span>{balanceMutation.isPending ? 'Querying Balance...' : 'Query Live M-Pesa Balance'}</span>
             </button>
+
+            {balanceResultUrl && (
+              <div
+                className={`p-3 rounded-lg border text-[11px] space-y-2 ${
+                  isCallbackLocalOrDev || (reachabilityStatus && !reachabilityStatus.reachable)
+                    ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 text-amber-800 dark:text-amber-200'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                <div className="font-medium">
+                  {isCallbackLocalOrDev
+                    ? 'Callback URL may block Safaricom (snapshots will stay PENDING):'
+                    : 'Active ResultURL:'}
+                </div>
+                <div className="tabular-mono break-all">{balanceResultUrl}</div>
+                {isCallbackLocalOrDev && (
+                  <div className="space-y-1">
+                    <div>
+                      AI Studio <span className="tabular-mono">ais-dev-*</span> and{' '}
+                      <span className="tabular-mono">localhost</span> URLs require login/private access, so Safaricom
+                      cannot POST callbacks here.
+                    </div>
+                    <div>
+                      Fix: Deploy to Cloud Run (allow unauthenticated access) or run an HTTPS tunnel, then paste that
+                      public <span className="tabular-mono">https://...</span> URL in{' '}
+                      <Link to="/settings" className="underline font-semibold">
+                        M-Pesa Settings → Public Callback Base URL Override
+                      </Link>
+                      .
+                    </div>
+                  </div>
+                )}
+                {reachabilityStatus && (
+                  <div className="font-medium">
+                    {reachabilityStatus.reachable ? 'Verified reachable: ' : 'Blocked: '}
+                    {reachabilityStatus.message}
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => reachabilityMutation.mutate()}
+                    disabled={reachabilityMutation.isPending}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-current/25 hover:bg-black/5 dark:hover:bg-white/5 font-medium"
+                  >
+                    <Wifi className="w-3 h-3" />
+                    <span>{reachabilityMutation.isPending ? 'Testing...' : 'Test Reachability'}</span>
+                  </button>
+                  <Link
+                    to="/settings"
+                    className="inline-flex items-center px-2.5 py-1 rounded border border-current/25 hover:bg-black/5 dark:hover:bg-white/5 font-medium"
+                  >
+                    Open M-Pesa Settings
+                  </Link>
+                </div>
+              </div>
+            )}
           </form>
         </div>
       </div>

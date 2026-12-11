@@ -4,8 +4,48 @@ import { AlertCircle, Check, Eye, RefreshCw, Search } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { StatusLabel, formatKes, formatTimestamp } from '../components/StatusLabel.tsx';
-import { api } from '../lib/api.ts';
+import { api, type MpesaTransaction } from '../lib/api.ts';
 import { useAppStore } from '../store/useAppStore.ts';
+
+function getReceiptNumber(tx: MpesaTransaction): string | null {
+  if (tx.mpesaReceiptNumber?.trim()) {
+    return tx.mpesaReceiptNumber.trim();
+  }
+  const cb = tx.rawCallback;
+  if (!cb || typeof cb !== 'object') return null;
+  const record = cb as Record<string, unknown>;
+
+  if (typeof record['TransID'] === 'string' && record['TransID'].trim()) {
+    return record['TransID'].trim();
+  }
+
+  const stkCallback = (record['Body'] as Record<string, unknown> | undefined)?.['stkCallback'];
+  if (stkCallback && typeof stkCallback === 'object') {
+    const items = (
+      (stkCallback as Record<string, unknown>)['CallbackMetadata'] as Record<string, unknown> | undefined
+    )?.['Item'];
+    const list = Array.isArray(items) ? items : items ? [items] : [];
+    for (const item of list) {
+      if (item && typeof item === 'object') {
+        const entry = item as { Name?: unknown; Value?: unknown };
+        if (entry.Name === 'MpesaReceiptNumber' && entry.Value !== undefined && entry.Value !== null) {
+          const val = String(entry.Value).trim();
+          if (val) return val;
+        }
+      }
+    }
+  }
+
+  const result = record['Result'];
+  if (result && typeof result === 'object') {
+    const txId = (result as Record<string, unknown>)['TransactionID'];
+    if (typeof txId === 'string' && txId.trim()) {
+      return txId.trim();
+    }
+  }
+
+  return null;
+}
 
 export function OverviewPage() {
   const environment = useAppStore((s) => s.environment);
@@ -33,13 +73,25 @@ export function OverviewPage() {
     },
   });
 
+  const resolveAllMutation = useMutation({
+    mutationFn: () => api.resolveAllErrors(environment),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['dashboard-summary', environment] });
+      showToast('success', 'All Daraja error diagnostics marked as resolved.');
+    },
+    onError: (err) => {
+      showToast('error', err instanceof Error ? err.message : 'Failed to resolve error logs.');
+    },
+  });
+
   const filteredTx = (data?.recentTransactions ?? []).filter((tx) => {
     if (categoryFilter !== 'ALL' && tx.txCategory !== categoryFilter) return false;
     if (!searchTerm.trim()) return true;
     const q = searchTerm.toLowerCase();
+    const receipt = getReceiptNumber(tx) ?? '';
     return (
       tx.phoneNumber.toLowerCase().includes(q) ||
-      (tx.mpesaReceiptNumber ?? '').toLowerCase().includes(q) ||
+      receipt.toLowerCase().includes(q) ||
       (tx.accountReference ?? '').toLowerCase().includes(q) ||
       (tx.checkoutRequestId ?? '').toLowerCase().includes(q)
     );
@@ -118,7 +170,7 @@ export function OverviewPage() {
 
       {/* Cashflow Chart & Latest Balance Snapshot */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="lg:col-span-2 p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col">
+        <div className="lg:col-span-2 min-w-0 p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col">
           <div className="flex items-center justify-between gap-4 mb-4">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -131,8 +183,8 @@ export function OverviewPage() {
           </div>
 
           {(data?.cashflowSeries?.length ?? 0) > 0 ? (
-            <div className="h-64 w-full">
-              <ResponsiveContainer width="100%" height="100%">
+            <div className="h-64 w-full min-w-0">
+              <ResponsiveContainer width="100%" height={256} minWidth={0}>
                 <BarChart data={data?.cashflowSeries ?? []} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#94a3b8" opacity={0.2} />
                   <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#64748b' }} />
@@ -267,7 +319,8 @@ export function OverviewPage() {
               <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-950/50">
                 <th className="py-3 px-4">Type</th>
                 <th className="py-3 px-4">Phone / Party</th>
-                <th className="py-3 px-4">Reference / Receipt</th>
+                <th className="py-3 px-4">M-Pesa Receipt</th>
+                <th className="py-3 px-4">Reference</th>
                 <th className="py-3 px-4 text-right">Amount</th>
                 <th className="py-3 px-4">Status</th>
                 <th className="py-3 px-4">Timestamp</th>
@@ -278,66 +331,78 @@ export function OverviewPage() {
               {isLoading ? (
                 Array.from({ length: 4 }).map((_, idx) => (
                   <tr key={idx} className="h-10">
-                    <td colSpan={7} className="px-4 py-2.5">
+                    <td colSpan={8} className="px-4 py-2.5">
                       <div className="h-4 w-full bg-slate-100 dark:bg-slate-800 rounded animate-pulse" />
                     </td>
                   </tr>
                 ))
               ) : filteredTx.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-10 px-4 text-center text-slate-500 dark:text-slate-400">
+                  <td colSpan={8} className="py-10 px-4 text-center text-slate-500 dark:text-slate-400">
                     No transactions match the current filter in {environment}.
                   </td>
                 </tr>
               ) : (
-                filteredTx.map((tx) => (
-                  <tr key={tx.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">
-                    <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                      {tx.txCategory.replace('_', ' ')}
-                      {tx.hakikishaVerified && (
-                        <span className="text-emerald-700 dark:text-emerald-400 font-normal"> · Hakikisha</span>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 tabular-mono text-slate-700 dark:text-slate-300">
-                      <div>{tx.phoneNumber}</div>
-                      {tx.hakikishaAccountName && (
-                        <div className="text-slate-500 dark:text-slate-400 font-sans">{tx.hakikishaAccountName}</div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 tabular-mono text-slate-700 dark:text-slate-300">
-                      <div>{tx.mpesaReceiptNumber ?? tx.accountReference ?? '—'}</div>
-                      <div className="text-slate-400 truncate max-w-[200px]">
-                        {tx.checkoutRequestId ?? tx.originatorConversationId ?? ''}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-right tabular-mono font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                      {formatKes(tx.amount)}
-                    </td>
-                    <td className="py-3 px-4">
-                      <StatusLabel status={tx.status} />
-                    </td>
-                    <td className="py-3 px-4 tabular-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                      {formatTimestamp(tx.createdAt)}
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openInspector({
-                            title: `${tx.txCategory} Transaction #${tx.id}`,
-                            subtitle: tx.mpesaReceiptNumber || tx.checkoutRequestId || tx.originatorConversationId || '',
-                            requestPayload: tx.rawRequest,
-                            responsePayload: tx.rawCallback,
-                          })
-                        }
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                      >
-                        <Eye className="w-3.5 h-3.5" />
-                        <span>Inspect</span>
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                filteredTx.map((tx) => {
+                  const receiptNumber = getReceiptNumber(tx);
+                  return (
+                    <tr key={tx.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">
+                      <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        {tx.txCategory.replace('_', ' ')}
+                        {tx.hakikishaVerified && (
+                          <span className="text-emerald-700 dark:text-emerald-400 font-normal"> · Hakikisha</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 tabular-mono text-slate-700 dark:text-slate-300">
+                        <div>{tx.phoneNumber}</div>
+                        {tx.hakikishaAccountName && (
+                          <div className="text-slate-500 dark:text-slate-400 font-sans">{tx.hakikishaAccountName}</div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 tabular-mono whitespace-nowrap">
+                        {receiptNumber ? (
+                          <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                            {receiptNumber}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400 dark:text-slate-500">—</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 tabular-mono text-slate-700 dark:text-slate-300">
+                        <div>{tx.accountReference ?? '—'}</div>
+                        <div className="text-slate-400 truncate max-w-[200px]">
+                          {tx.checkoutRequestId ?? tx.originatorConversationId ?? ''}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-right tabular-mono font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        {formatKes(tx.amount)}
+                      </td>
+                      <td className="py-3 px-4">
+                        <StatusLabel status={tx.status} />
+                      </td>
+                      <td className="py-3 px-4 tabular-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {formatTimestamp(tx.createdAt)}
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openInspector({
+                              title: `${tx.txCategory} Transaction #${tx.id}`,
+                              subtitle: receiptNumber || tx.checkoutRequestId || tx.originatorConversationId || '',
+                              requestPayload: tx.rawRequest,
+                              responsePayload: tx.rawCallback,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>Inspect</span>
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -346,7 +411,7 @@ export function OverviewPage() {
 
       {/* Daraja Error Handling & Callback Diagnostics */}
       <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
               Daraja Error Handling & Diagnostics
@@ -355,6 +420,17 @@ export function OverviewPage() {
               Captured HTTP, OAuth, ResultCode, and QueueTimeOut errors from Safaricom endpoints
             </p>
           </div>
+          {(data?.kpis?.unresolvedErrors ?? 0) > 0 && (
+            <button
+              type="button"
+              onClick={() => resolveAllMutation.mutate()}
+              disabled={resolveAllMutation.isPending}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-emerald-600/40 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-xs font-medium disabled:opacity-60"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>{resolveAllMutation.isPending ? 'Resolving...' : 'Resolve All'}</span>
+            </button>
+          )}
         </div>
 
         <div className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -404,7 +480,11 @@ export function OverviewPage() {
                   >
                     Inspect
                   </button>
-                  {!errItem.resolved && (
+                  {errItem.resolved ? (
+                    <span className="px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
+                      Resolved
+                    </span>
+                  ) : (
                     <button
                       type="button"
                       onClick={() => resolveMutation.mutate(errItem.id)}

@@ -53,6 +53,7 @@ function CredentialInput({
   placeholder,
   isSaved,
   maskedPlaceholder,
+  savedPlainValue,
   isEditing,
   onStartEdit,
   onCancelEdit,
@@ -67,6 +68,7 @@ function CredentialInput({
   placeholder: string;
   isSaved: boolean;
   maskedPlaceholder?: string | null;
+  savedPlainValue?: string | null;
   isEditing: boolean;
   onStartEdit: () => void;
   onCancelEdit: () => void;
@@ -74,11 +76,18 @@ function CredentialInput({
   isSecret?: boolean;
 }) {
   const [visible, setVisible] = useState(false);
+  const [revealSaved, setRevealSaved] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const locked = isSaved && !isEditing;
+  const canRevealSaved = Boolean(locked && savedPlainValue);
+
+  useEffect(() => {
+    setRevealSaved(false);
+  }, [savedPlainValue, isSaved, isEditing]);
 
   const handleEditClick = () => {
     setVisible(false);
+    setRevealSaved(false);
     onStartEdit();
     setTimeout(() => {
       inputRef.current?.focus();
@@ -87,12 +96,14 @@ function CredentialInput({
 
   const handleCancelClick = () => {
     setVisible(false);
+    setRevealSaved(false);
     onCancelEdit();
   };
 
   const resolvedType = locked ? 'text' : isSecret && !visible ? 'password' : 'text';
+  const resolvedValue = locked ? (revealSaved && savedPlainValue ? savedPlainValue : '') : value;
   const resolvedPlaceholder = locked ? maskedPlaceholder || '************' : placeholder;
-  const paddingRightClass = locked ? 'pr-20' : isSecret ? 'pr-28' : 'pr-22';
+  const paddingRightClass = locked ? (canRevealSaved ? 'pr-28' : 'pr-20') : isSecret ? 'pr-28' : 'pr-22';
 
   return (
     <div>
@@ -107,18 +118,32 @@ function CredentialInput({
           ref={inputRef}
           id={id}
           type={resolvedType}
-          value={locked ? '' : value}
-          disabled={locked}
+          value={resolvedValue}
+          disabled={locked && !revealSaved}
+          readOnly={locked && revealSaved}
           onChange={(e) => onChange(e.target.value)}
           placeholder={resolvedPlaceholder}
           autoComplete="off"
           className={`w-full ${paddingRightClass} px-3.5 py-2 text-sm tabular-mono rounded-lg border transition-colors focus:outline-none focus:ring-2 focus:ring-emerald-600 ${
             locked
-              ? 'border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900/70 text-slate-500 dark:text-slate-400 placeholder:text-slate-700 dark:placeholder:text-slate-300 placeholder:tracking-widest cursor-not-allowed'
+              ? revealSaved
+                ? 'border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900/70 text-slate-800 dark:text-slate-100'
+                : 'border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900/70 text-slate-500 dark:text-slate-400 placeholder:text-slate-700 dark:placeholder:text-slate-300 placeholder:tracking-widest cursor-not-allowed'
               : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100'
           }`}
         />
         <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+          {canRevealSaved && (
+            <button
+              type="button"
+              onClick={() => setRevealSaved((v) => !v)}
+              aria-label={revealSaved ? `Hide saved ${label}` : `Show saved ${label}`}
+              title={revealSaved ? `Hide saved ${label}` : `Show saved ${label}`}
+              className="p-1 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100"
+            >
+              {revealSaved ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            </button>
+          )}
           {!locked && isSecret && (
             <button
               type="button"
@@ -158,6 +183,7 @@ function CredentialInput({
 
 type FieldKey =
   | 'shortcode'
+  | 'callbackBaseUrl'
   | 'consumerKey'
   | 'consumerSecret'
   | 'passkey'
@@ -176,6 +202,7 @@ export function SettingsPage() {
 
   const [targetEnv, setTargetEnv] = useState<DarajaEnvironment>(globalEnv);
   const [shortcode, setShortcode] = useState('');
+  const [callbackBaseUrl, setCallbackBaseUrl] = useState('');
   const [consumerKey, setConsumerKey] = useState('');
   const [consumerSecret, setConsumerSecret] = useState('');
   const [passkey, setPasskey] = useState('');
@@ -186,6 +213,12 @@ export function SettingsPage() {
   const [billManagerKey, setBillManagerKey] = useState('');
   const [editingFields, setEditingFields] = useState<Partial<Record<FieldKey, boolean>>>({});
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const [reachabilityResult, setReachabilityResult] = useState<{
+    reachable: boolean;
+    status: number | null;
+    pingUrl: string;
+    message: string;
+  } | null>(null);
   const certTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   const isAdmin = user?.role === 'admin';
@@ -207,6 +240,7 @@ export function SettingsPage() {
 
   const resetFormInputs = () => {
     setShortcode('');
+    setCallbackBaseUrl('');
     setInitiatorName('');
     setConsumerKey('');
     setConsumerSecret('');
@@ -220,7 +254,7 @@ export function SettingsPage() {
 
   useEffect(() => {
     resetFormInputs();
-  }, [settingsData, targetEnv]);
+  }, [targetEnv]);
 
   const startEditing = (field: FieldKey) => {
     setEditingFields((prev) => ({ ...prev, [field]: true }));
@@ -241,6 +275,7 @@ export function SettingsPage() {
       api.saveDarajaSettings({
         environment: targetEnv,
         shortcode: shortcode.trim() || undefined,
+        callbackBaseUrl: callbackBaseUrl.trim() || undefined,
         consumerKey: consumerKey.trim() || undefined,
         consumerSecret: consumerSecret.trim() || undefined,
         passkey: passkey.trim() || undefined,
@@ -298,8 +333,24 @@ export function SettingsPage() {
     },
   });
 
+  const testReachabilityMutation = useMutation({
+    mutationFn: () =>
+      api.testCallbackReachability({
+        environment: targetEnv,
+        baseUrl: callbackBaseUrl.trim() || undefined,
+      }),
+    onSuccess: (res) => {
+      setReachabilityResult(res);
+      showToast(res.reachable ? 'success' : 'error', res.message);
+    },
+    onError: (err) => {
+      showToast('error', err instanceof Error ? err.message : 'Callback reachability test failed.');
+    },
+  });
+
   const hasDraftInput = Boolean(
     shortcode.trim() ||
+      callbackBaseUrl.trim() ||
       consumerKey.trim() ||
       consumerSecret.trim() ||
       passkey.trim() ||
@@ -470,12 +521,14 @@ export function SettingsPage() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <CredentialInput
                 id="daraja-shortcode"
-                label="Business ShortCode / Paybill / Till"
+                label="Business ShortCode (Paybill or Store / HO Number)"
+                hint="For Paybill use your Paybill number. For Buy Goods Till use your Store / Head Office number here and pass the Till number as PartyB."
                 value={shortcode}
                 onChange={setShortcode}
-                placeholder={targetEnv === 'sandbox' ? '174379' : 'Your live Paybill / Till'}
+                placeholder={targetEnv === 'sandbox' ? '174379' : 'Your live Paybill or Store number'}
                 isSaved={settings?.shortcodeSource === 'database'}
                 maskedPlaceholder={settings?.shortcode || null}
+                savedPlainValue={settings?.shortcodeValue || null}
                 isEditing={Boolean(editingFields.shortcode)}
                 onStartEdit={() => startEditing('shortcode')}
                 onCancelEdit={() => cancelEditing('shortcode', setShortcode)}
@@ -521,6 +574,25 @@ export function SettingsPage() {
                 onCancelEdit={() => cancelEditing('consumerSecret', setConsumerSecret)}
                 onClear={() => clearFieldMutation.mutate('consumerSecret')}
               />
+
+              <div className="md:col-span-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <CredentialInput
+                  id="daraja-callback-base-url"
+                  label="Public Callback Base URL Override (optional — fixes ais-dev / localhost PENDING callbacks)"
+                  hint="Paste a public HTTPS URL without Google login/IAP (e.g., your deployed Cloud Run URL https://your-service.run.app or an ngrok/cloudflared tunnel). Overrides APP_URL for all Daraja webhooks."
+                  value={callbackBaseUrl}
+                  onChange={setCallbackBaseUrl}
+                  placeholder="https://your-deployed-service.run.app"
+                  isSaved={Boolean(settings?.callbackBaseUrl)}
+                  maskedPlaceholder={settings?.callbackBaseUrl || null}
+                  savedPlainValue={settings?.callbackBaseUrl || null}
+                  isEditing={Boolean(editingFields.callbackBaseUrl)}
+                  onStartEdit={() => startEditing('callbackBaseUrl')}
+                  onCancelEdit={() => cancelEditing('callbackBaseUrl', setCallbackBaseUrl)}
+                  onClear={() => clearFieldMutation.mutate('callbackBaseUrl')}
+                  isSecret={false}
+                />
+              </div>
             </div>
           </div>
 
@@ -711,14 +783,44 @@ export function SettingsPage() {
       {/* Safaricom Callback URLs Reference */}
       {callbackEntries.length > 0 && (
         <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
-          <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Active Safaricom Callback Endpoints ({targetEnv})
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Clean HTTPS paths automatically sent in Daraja payloads (compliant with Safaricom URL keyword rules).
-            </p>
+          <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Active Safaricom Callback Endpoints ({targetEnv})
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Clean HTTPS paths automatically sent in Daraja payloads (compliant with Safaricom URL keyword rules).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => testReachabilityMutation.mutate()}
+              disabled={testReachabilityMutation.isPending}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60"
+            >
+              {testReachabilityMutation.isPending ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Wifi className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+              )}
+              <span>Test Callback Reachability</span>
+            </button>
           </div>
+          {reachabilityResult && (
+            <div
+              className={`px-6 py-3 border-b text-xs ${
+                reachabilityResult.reachable
+                  ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-200'
+                  : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 text-amber-800 dark:text-amber-200'
+              }`}
+            >
+              <span className="font-semibold">
+                {reachabilityResult.reachable ? 'Reachable' : 'Blocked'}
+                {reachabilityResult.status ? ` (HTTP ${reachabilityResult.status})` : ''}:
+              </span>{' '}
+              {reachabilityResult.message}
+            </div>
+          )}
           <div className="divide-y divide-slate-100 dark:divide-slate-800">
             {callbackEntries.map((item) => (
               <div

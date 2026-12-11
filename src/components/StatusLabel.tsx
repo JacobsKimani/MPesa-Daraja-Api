@@ -26,7 +26,7 @@ export function StatusLabel({ status }: { status: string }) {
       </span>
     );
   }
-  if (normalized === 'TIMEOUT') {
+  if (normalized === 'TIMEOUT' || normalized === 'NO_RECORDS') {
     return (
       <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap">
         <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />

@@ -29,6 +29,7 @@ export interface DarajaEnvConfig {
   securityCredential: string;
   certPem: string;
   billManagerAppKey: string;
+  callbackBaseUrl: string;
 }
 
 export interface DarajaCallbackUrls {
@@ -49,6 +50,7 @@ export interface DarajaReadiness {
   environment: DarajaEnvironment;
   baseUrl: string;
   appUrlConfigured: boolean;
+  callbackBaseUrlSource: 'database' | 'env' | 'request' | 'default';
   webhookBaseUrl: string;
   callbackUrls: DarajaCallbackUrls;
   shortcodeMasked: string | null;
@@ -92,6 +94,7 @@ export async function getDarajaConfig(environment: DarajaEnvironment): Promise<D
     securityCredential: row ? decryptDarajaSecret(row.securityCredentialEnc) : '',
     certPem,
     billManagerAppKey: row ? decryptDarajaSecret(row.billManagerKeyEnc) : '',
+    callbackBaseUrl: row?.callbackBaseUrl?.trim().replace(/\/+$/, '') || '',
   };
 }
 
@@ -104,7 +107,10 @@ export interface SecretFieldStatus {
 export interface MaskedDarajaSettings {
   environment: DarajaEnvironment;
   shortcode: string;
+  shortcodeValue: string;
   shortcodeSource: 'database' | 'none';
+  callbackBaseUrl: string;
+  callbackBaseUrlSource: 'database' | 'env' | 'request' | 'default';
   initiatorName: string;
   initiatorNameSource: 'database' | 'none';
   certSource: 'database' | 'default_sandbox_cer' | 'none';
@@ -127,7 +133,10 @@ function buildSecretStatus(dbValue: string): SecretFieldStatus {
   return { configured: false, source: 'none', masked: null };
 }
 
-export async function getMaskedDarajaSettings(environment: DarajaEnvironment): Promise<MaskedDarajaSettings> {
+export async function getMaskedDarajaSettings(
+  environment: DarajaEnvironment,
+  requestOrigin?: string | null,
+): Promise<MaskedDarajaSettings> {
   const row = await dbRepo.getDarajaSettings(environment);
   const consumerKey = row ? decryptDarajaSecret(row.consumerKeyEnc) : '';
   const consumerSecret = row ? decryptDarajaSecret(row.consumerSecretEnc) : '';
@@ -137,6 +146,7 @@ export async function getMaskedDarajaSettings(environment: DarajaEnvironment): P
   const billManagerAppKey = row ? decryptDarajaSecret(row.billManagerKeyEnc) : '';
   const shortcode = row?.shortcode?.trim() || '';
   const initiatorName = row?.initiatorName?.trim() || '';
+  const callbackBaseUrl = row?.callbackBaseUrl?.trim().replace(/\/+$/, '') || '';
   const dbCertPem = row?.certPem?.trim() || '';
   const activeCertPem = dbCertPem || (environment === 'sandbox' ? loadDefaultSandboxCertPem() : '');
 
@@ -158,12 +168,18 @@ export async function getMaskedDarajaSettings(environment: DarajaEnvironment): P
     securityCredential,
     certPem: activeCertPem,
     billManagerAppKey,
+    callbackBaseUrl,
   };
+
+  const readiness = await getDarajaReadiness(environment, cfg, requestOrigin);
 
   return {
     environment,
     shortcode: maskSecretValue(shortcode) ?? '',
+    shortcodeValue: shortcode,
     shortcodeSource: shortcode ? 'database' : 'none',
+    callbackBaseUrl,
+    callbackBaseUrlSource: readiness.callbackBaseUrlSource,
     initiatorName: maskSecretValue(initiatorName) ?? '',
     initiatorNameSource: initiatorName ? 'database' : 'none',
     certSource,
@@ -176,43 +192,81 @@ export async function getMaskedDarajaSettings(environment: DarajaEnvironment): P
     initiatorPassword: buildSecretStatus(initiatorPassword),
     billManagerKey: buildSecretStatus(billManagerAppKey),
     updatedAt: row?.updatedAt ?? null,
-    readiness: await getDarajaReadiness(environment, cfg),
+    readiness,
   };
 }
 
-export function getAppBaseUrl(): string {
-  const raw = process.env['APP_URL']?.trim();
-  if (!raw || raw === 'MY_APP_URL') {
-    return 'http://localhost:3000';
+let lastKnownPublicOrigin: string | null = null;
+
+export function notePublicOrigin(origin?: string | null): void {
+  const clean = origin?.trim().replace(/\/+$/, '');
+  if (clean && clean.startsWith('https://') && !clean.includes('ais-dev-')) {
+    lastKnownPublicOrigin = clean;
   }
-  return raw.replace(/\/+$/, '');
 }
 
-export function buildWebhookUrl(pathSegment: string, environment: DarajaEnvironment): string {
-  const base = getAppBaseUrl();
+export function resolveWebhookBaseUrl(
+  customBaseUrl?: string | null,
+  requestOrigin?: string | null,
+): { baseUrl: string; source: 'database' | 'env' | 'request' | 'default' } {
+  const custom = customBaseUrl?.trim().replace(/\/+$/, '');
+  if (custom && /^https?:\/\//i.test(custom)) {
+    return { baseUrl: custom, source: 'database' };
+  }
+  const reqUrl = requestOrigin?.trim().replace(/\/+$/, '') || lastKnownPublicOrigin;
+  const isPublicReq = Boolean(reqUrl && reqUrl.startsWith('https://') && !reqUrl.includes('ais-dev-'));
+  const envUrl = process.env['APP_URL']?.trim().replace(/\/+$/, '');
+  if (envUrl && envUrl !== 'MY_APP_URL' && /^https?:\/\//i.test(envUrl)) {
+    if (envUrl.includes('ais-dev-') && isPublicReq && reqUrl) {
+      return { baseUrl: reqUrl, source: 'request' };
+    }
+    return { baseUrl: envUrl, source: 'env' };
+  }
+  if (isPublicReq && reqUrl) {
+    return { baseUrl: reqUrl, source: 'request' };
+  }
+  return { baseUrl: 'http://localhost:3000', source: 'default' };
+}
+
+export function getAppBaseUrl(): string {
+  return resolveWebhookBaseUrl().baseUrl;
+}
+
+export function buildWebhookUrl(
+  pathSegment: string,
+  environment: DarajaEnvironment,
+  customBaseUrl?: string | null,
+  requestOrigin?: string | null,
+): string {
+  const { baseUrl } = resolveWebhookBaseUrl(customBaseUrl, requestOrigin);
   const cleanSegment = pathSegment.replace(/^\/+/, '');
-  return `${base}/api/callbacks/${environment}/${cleanSegment}`;
+  return `${baseUrl}/api/callbacks/${environment}/${cleanSegment}`;
 }
 
-export function getCallbackUrls(environment: DarajaEnvironment): DarajaCallbackUrls {
+export function getCallbackUrls(
+  environment: DarajaEnvironment,
+  customBaseUrl?: string | null,
+  requestOrigin?: string | null,
+): DarajaCallbackUrls {
   return {
-    stkCallbackUrl: buildWebhookUrl('stk', environment),
-    c2bConfirmationUrl: buildWebhookUrl('c2b/confirmation', environment),
-    c2bValidationUrl: buildWebhookUrl('c2b/validation', environment),
-    b2cResultUrl: buildWebhookUrl('b2c/result', environment),
-    b2cTimeoutUrl: buildWebhookUrl('b2c/timeout', environment),
-    balanceResultUrl: buildWebhookUrl('balance/result', environment),
-    balanceTimeoutUrl: buildWebhookUrl('balance/timeout', environment),
-    reversalResultUrl: buildWebhookUrl('reversal/result', environment),
-    reversalTimeoutUrl: buildWebhookUrl('reversal/timeout', environment),
-    pullCallbackUrl: buildWebhookUrl('pull', environment),
-    billManagerCallbackUrl: buildWebhookUrl('bill-manager', environment),
+    stkCallbackUrl: buildWebhookUrl('stk', environment, customBaseUrl, requestOrigin),
+    c2bConfirmationUrl: buildWebhookUrl('c2b/confirmation', environment, customBaseUrl, requestOrigin),
+    c2bValidationUrl: buildWebhookUrl('c2b/validation', environment, customBaseUrl, requestOrigin),
+    b2cResultUrl: buildWebhookUrl('b2c/result', environment, customBaseUrl, requestOrigin),
+    b2cTimeoutUrl: buildWebhookUrl('b2c/timeout', environment, customBaseUrl, requestOrigin),
+    balanceResultUrl: buildWebhookUrl('balance/result', environment, customBaseUrl, requestOrigin),
+    balanceTimeoutUrl: buildWebhookUrl('balance/timeout', environment, customBaseUrl, requestOrigin),
+    reversalResultUrl: buildWebhookUrl('reversal/result', environment, customBaseUrl, requestOrigin),
+    reversalTimeoutUrl: buildWebhookUrl('reversal/timeout', environment, customBaseUrl, requestOrigin),
+    pullCallbackUrl: buildWebhookUrl('pull', environment, customBaseUrl, requestOrigin),
+    billManagerCallbackUrl: buildWebhookUrl('bill-manager', environment, customBaseUrl, requestOrigin),
   };
 }
 
 export async function getDarajaReadiness(
   environment: DarajaEnvironment,
   existingCfg?: DarajaEnvConfig,
+  requestOrigin?: string | null,
 ): Promise<DarajaReadiness> {
   const cfg = existingCfg ?? (await getDarajaConfig(environment));
   const missingKeys: string[] = [];
@@ -243,14 +297,15 @@ export async function getDarajaReadiness(
       ? `${cfg.shortcode.slice(0, 2)}${'*'.repeat(cfg.shortcode.length - 4)}${cfg.shortcode.slice(-2)}`
       : cfg.shortcode || null;
 
-  const appUrl = process.env['APP_URL']?.trim();
+  const resolvedWebhook = resolveWebhookBaseUrl(cfg.callbackBaseUrl, requestOrigin);
 
   return {
     environment,
     baseUrl: cfg.baseUrl,
-    appUrlConfigured: Boolean(appUrl && appUrl !== 'MY_APP_URL' && appUrl.startsWith('https://')),
-    webhookBaseUrl: `${getAppBaseUrl()}/api/callbacks/${environment}`,
-    callbackUrls: getCallbackUrls(environment),
+    appUrlConfigured: resolvedWebhook.baseUrl.startsWith('https://'),
+    callbackBaseUrlSource: resolvedWebhook.source,
+    webhookBaseUrl: `${resolvedWebhook.baseUrl}/api/callbacks/${environment}`,
+    callbackUrls: getCallbackUrls(environment, cfg.callbackBaseUrl, requestOrigin),
     shortcodeMasked: masked,
     hasOAuth,
     hasStk,
@@ -260,6 +315,82 @@ export async function getDarajaReadiness(
     hasSecurityCredential,
     missingKeys,
   };
+}
+
+export async function testCallbackReachability(baseUrl: string, environment: DarajaEnvironment) {
+  const cleanBase = baseUrl.trim().replace(/\/+$/, '');
+  const pingUrl = `${cleanBase}/api/callbacks/${environment}/ping`;
+
+  if (cleanBase.startsWith('http://localhost') || cleanBase.startsWith('http://127.0.0.1')) {
+    return {
+      reachable: false,
+      status: null as number | null,
+      pingUrl,
+      reason: 'LOCALHOST',
+      message: 'Localhost URLs cannot be reached by Safaricom servers. Deploy to Cloud Run or use an HTTPS tunnel.',
+    };
+  }
+
+  try {
+    const res = await fetch(pingUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(8000),
+    });
+    const text = await res.text();
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+
+    if (res.status === 200 && parsed?.['service'] === 'daraja-callbacks') {
+      return {
+        reachable: true,
+        status: res.status,
+        pingUrl,
+        reason: 'OK',
+        message: 'Publicly reachable! Safaricom can POST callbacks to this URL without login/IAP blocks.',
+      };
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      return {
+        reachable: false,
+        status: res.status,
+        pingUrl,
+        reason: 'AUTH_REDIRECT',
+        message: `Blocked by HTTP ${res.status} login/IAP redirect (e.g., AI Studio ais-dev preview). Deploy to Cloud Run with public access or use a public HTTPS tunnel.`,
+      };
+    }
+
+    if (res.status === 401 || res.status === 403) {
+      return {
+        reachable: false,
+        status: res.status,
+        pingUrl,
+        reason: 'FORBIDDEN',
+        message: `Blocked with HTTP ${res.status} (authentication required). Enable unauthenticated invocations on Cloud Run or use a public URL.`,
+      };
+    }
+
+    return {
+      reachable: false,
+      status: res.status,
+      pingUrl,
+      reason: 'UNEXPECTED_RESPONSE',
+      message: `Endpoint returned HTTP ${res.status} instead of the Daraja callback ping response.`,
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      status: null as number | null,
+      pingUrl,
+      reason: 'NETWORK_ERROR',
+      message: err instanceof Error ? `Failed to reach ${pingUrl}: ${err.message}` : 'Network error reaching callback URL.',
+    };
+  }
 }
 
 export function formatDarajaTimestamp(date = new Date()): string {
@@ -354,7 +485,11 @@ async function getAccessToken(cfg: DarajaEnvConfig): Promise<string> {
       },
     });
     const text = await res.text();
-    data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    try {
+      data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      data = { rawText: text.slice(0, 500) };
+    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to connect to Safaricom Daraja OAuth endpoint';
     await dbRepo.logDarajaError({
@@ -368,20 +503,19 @@ async function getAccessToken(cfg: DarajaEnvConfig): Promise<string> {
     throw new DarajaApiError(msg, 502, 'NETWORK_ERROR');
   }
 
-  console.log(
-    JSON.stringify({
-      type: 'daraja_http',
-      requestId: traceCtx?.requestId ?? null,
-      traceId: traceCtx?.traceId ?? null,
-      environment: cfg.environment,
-      apiDomain: 'OAUTH',
-      endpointPath: '/oauth/v1/generate',
-      status: res.status,
-      durationMs: Date.now() - startedAt,
-    }),
-  );
-
   if (!res.ok || typeof data['access_token'] !== 'string') {
+    console.error(
+      JSON.stringify({
+        type: 'daraja_http',
+        requestId: traceCtx?.requestId ?? null,
+        traceId: traceCtx?.traceId ?? null,
+        environment: cfg.environment,
+        apiDomain: 'OAUTH',
+        endpointPath: '/oauth/v1/generate',
+        status: res.status,
+        durationMs: Date.now() - startedAt,
+      }),
+    );
     const errMsg =
       (data['errorMessage'] as string) ||
       (data['error_description'] as string) ||
@@ -409,12 +543,59 @@ async function getAccessToken(cfg: DarajaEnvConfig): Promise<string> {
   return data['access_token'];
 }
 
+export interface StkQueryOutcome {
+  state: 'PENDING' | 'COMPLETED' | 'FAILED' | 'TIMEOUT';
+  resultCode: string | null;
+  resultDesc: string | null;
+  rawResponse: Record<string, unknown>;
+}
+
+export function classifyStkQueryResponse(data: Record<string, unknown>): StkQueryOutcome {
+  const errCode = typeof data['errorCode'] === 'string' ? data['errorCode'].trim() : '';
+  const errMsg = typeof data['errorMessage'] === 'string' ? data['errorMessage'].trim() : '';
+
+  // Safaricom returns HTTP 500 + errorCode 500.001.1001 while awaiting customer PIN entry
+  if (errCode === '500.001.1001' || errMsg.toLowerCase().includes('being processed')) {
+    return {
+      state: 'PENDING',
+      resultCode: errCode || null,
+      resultDesc: errMsg || 'The transaction is being processed',
+      rawResponse: data,
+    };
+  }
+
+  const hasResultCode = data['ResultCode'] !== undefined && data['ResultCode'] !== null && String(data['ResultCode']).trim() !== '';
+  const resultCode = hasResultCode ? String(data['ResultCode']).trim() : null;
+  const resultDesc =
+    (typeof data['ResultDesc'] === 'string' && data['ResultDesc'].trim()) ||
+    (typeof data['ResponseDescription'] === 'string' && data['ResponseDescription'].trim()) ||
+    null;
+
+  if (resultCode === '0') {
+    return { state: 'COMPLETED', resultCode, resultDesc, rawResponse: data };
+  }
+  if (resultCode === '1037') {
+    return { state: 'TIMEOUT', resultCode, resultDesc, rawResponse: data };
+  }
+  if (resultCode !== null) {
+    return { state: 'FAILED', resultCode, resultDesc, rawResponse: data };
+  }
+
+  return {
+    state: 'PENDING',
+    resultCode: null,
+    resultDesc: resultDesc ?? 'Transaction is awaiting customer confirmation',
+    rawResponse: data,
+  };
+}
+
 async function darajaPost<T extends Record<string, unknown>>(
   cfg: DarajaEnvConfig,
   apiDomain: ApiDomain,
   endpointPath: string,
   payload: Record<string, unknown>,
   extraHeaders?: Record<string, string>,
+  options?: { allowErrorCodes?: string[]; allowPendingProcessing?: boolean },
 ): Promise<T> {
   const token = await getAccessToken(cfg);
   const url = `${cfg.baseUrl}${endpointPath}`;
@@ -453,21 +634,30 @@ async function darajaPost<T extends Record<string, unknown>>(
     throw new DarajaApiError(msg, 502, 'NETWORK_ERROR');
   }
 
-  console.log(
-    JSON.stringify({
-      type: 'daraja_http',
-      requestId: traceCtx?.requestId ?? null,
-      traceId: traceCtx?.traceId ?? null,
-      environment: cfg.environment,
-      apiDomain,
-      endpointPath,
-      status: res.status,
-      durationMs: Date.now() - startedAt,
-    }),
-  );
+  const errorCodeStr = typeof data['errorCode'] === 'string' ? data['errorCode'].trim() : '';
+  const errorMsgStr = typeof data['errorMessage'] === 'string' ? data['errorMessage'].trim() : '';
+  const isAllowedPending =
+    Boolean(options?.allowPendingProcessing) &&
+    (errorCodeStr === '500.001.1001' || errorMsgStr.toLowerCase().includes('being processed'));
+  const isAllowedCode = Boolean(errorCodeStr && options?.allowErrorCodes?.includes(errorCodeStr));
 
-  const hasDarajaErrorCode = typeof data['errorCode'] === 'string' && data['errorCode'].length > 0;
-  if (!res.ok || hasDarajaErrorCode) {
+  const hasDarajaErrorCode = errorCodeStr.length > 0;
+  const rescodeNum = Number(data['rescode']);
+  const hasBillManagerError =
+    apiDomain === 'BILL_MANAGER' && Number.isFinite(rescodeNum) && rescodeNum >= 400;
+  if ((!res.ok || hasDarajaErrorCode || hasBillManagerError) && !isAllowedPending && !isAllowedCode) {
+    console.error(
+      JSON.stringify({
+        type: 'daraja_http',
+        requestId: traceCtx?.requestId ?? null,
+        traceId: traceCtx?.traceId ?? null,
+        environment: cfg.environment,
+        apiDomain,
+        endpointPath,
+        status: res.status,
+        durationMs: Date.now() - startedAt,
+      }),
+    );
     const errMsg =
       (data['errorMessage'] as string) ||
       (data['ResponseDescription'] as string) ||
@@ -507,9 +697,11 @@ export const darajaClient = {
     transactionDesc: string;
     transactionType?: 'CustomerPayBillOnline' | 'CustomerBuyGoodsOnline';
     partyB?: string;
+    businessShortCode?: string;
   }) {
     const cfg = await getDarajaConfig(input.environment);
-    if (!cfg.shortcode || !cfg.passkey) {
+    const businessShortCode = input.businessShortCode?.trim() || cfg.shortcode;
+    if (!businessShortCode || !cfg.passkey) {
       throw new DarajaApiError(
         `Missing Daraja ${cfg.environment} STK configuration (ShortCode / STK Passkey) in M-Pesa Settings.`,
         428,
@@ -517,28 +709,29 @@ export const darajaClient = {
       );
     }
     const timestamp = formatDarajaTimestamp();
-    const password = generateStkPassword(cfg.shortcode, cfg.passkey, timestamp);
+    const password = generateStkPassword(businessShortCode, cfg.passkey, timestamp);
     const normalizedPhone = normalizeKenyanPhone(input.phoneNumber);
     const payload = {
-      BusinessShortCode: cfg.shortcode,
+      BusinessShortCode: businessShortCode,
       Password: password,
       Timestamp: timestamp,
       TransactionType: input.transactionType ?? 'CustomerPayBillOnline',
       Amount: Math.round(input.amount),
       PartyA: normalizedPhone,
-      PartyB: input.partyB?.trim() || cfg.shortcode,
+      PartyB: input.partyB?.trim() || businessShortCode,
       PhoneNumber: normalizedPhone,
-      CallBackURL: buildWebhookUrl('stk', cfg.environment),
+      CallBackURL: buildWebhookUrl('stk', cfg.environment, cfg.callbackBaseUrl),
       AccountReference: input.accountReference.slice(0, 12),
       TransactionDesc: input.transactionDesc.slice(0, 13) || 'Payment',
     };
     const response = await darajaPost(cfg, 'STK', '/mpesa/stkpush/v1/processrequest', payload);
-    return { cfg, payload: redactSensitiveRequest(payload), response };
+    return { cfg, businessShortCode, payload: redactSensitiveRequest(payload), response };
   },
 
-  async stkQuery(input: { environment: DarajaEnvironment; checkoutRequestId: string }) {
+  async stkQuery(input: { environment: DarajaEnvironment; checkoutRequestId: string; businessShortCode?: string }) {
     const cfg = await getDarajaConfig(input.environment);
-    if (!cfg.shortcode || !cfg.passkey) {
+    const businessShortCode = input.businessShortCode?.trim() || cfg.shortcode;
+    if (!businessShortCode || !cfg.passkey) {
       throw new DarajaApiError(
         `Missing Daraja ${cfg.environment} STK configuration (ShortCode / STK Passkey) in M-Pesa Settings.`,
         428,
@@ -546,15 +739,19 @@ export const darajaClient = {
       );
     }
     const timestamp = formatDarajaTimestamp();
-    const password = generateStkPassword(cfg.shortcode, cfg.passkey, timestamp);
+    const password = generateStkPassword(businessShortCode, cfg.passkey, timestamp);
     const payload = {
-      BusinessShortCode: cfg.shortcode,
+      BusinessShortCode: businessShortCode,
       Password: password,
       Timestamp: timestamp,
       CheckoutRequestID: input.checkoutRequestId,
     };
-    const response = await darajaPost(cfg, 'STK_QUERY', '/mpesa/stkpushquery/v1/query', payload);
-    return { cfg, payload: redactSensitiveRequest(payload), response };
+    const response = await darajaPost(cfg, 'STK_QUERY', '/mpesa/stkpushquery/v1/query', payload, undefined, {
+      allowErrorCodes: ['500.001.1001'],
+      allowPendingProcessing: true,
+    });
+    const outcome = classifyStkQueryResponse(response);
+    return { cfg, payload: redactSensitiveRequest(payload), response, outcome };
   },
 
   async c2bRegisterUrls(input: {
@@ -570,8 +767,8 @@ export const darajaClient = {
     const payload = {
       ShortCode: shortcode,
       ResponseType: input.responseType,
-      ConfirmationURL: buildWebhookUrl('c2b/confirmation', cfg.environment),
-      ValidationURL: buildWebhookUrl('c2b/validation', cfg.environment),
+      ConfirmationURL: buildWebhookUrl('c2b/confirmation', cfg.environment, cfg.callbackBaseUrl),
+      ValidationURL: buildWebhookUrl('c2b/validation', cfg.environment, cfg.callbackBaseUrl),
     };
     const response = await darajaPost(cfg, 'C2B', '/mpesa/c2b/v2/registerurl', payload);
     return { cfg, payload, response };
@@ -605,8 +802,8 @@ export const darajaClient = {
       PartyA: cfg.shortcode,
       PartyB: normalizeKenyanPhone(input.partyB),
       Remarks: input.remarks.slice(0, 100),
-      QueueTimeOutURL: buildWebhookUrl('b2c/timeout', cfg.environment),
-      ResultURL: buildWebhookUrl('b2c/result', cfg.environment),
+      QueueTimeOutURL: buildWebhookUrl('b2c/timeout', cfg.environment, cfg.callbackBaseUrl),
+      ResultURL: buildWebhookUrl('b2c/result', cfg.environment, cfg.callbackBaseUrl),
       Occasion: (input.occasion || 'Disbursement').slice(0, 100),
     };
     const response = await darajaPost(cfg, 'B2C', '/mpesa/b2c/v3/paymentrequest', payload);
@@ -623,7 +820,7 @@ export const darajaClient = {
       ShortCode: shortcode,
       RequestType: 'Pull',
       NominatedNumber: normalizeKenyanPhone(input.nominatedNumber),
-      CallBackURL: buildWebhookUrl('pull', cfg.environment),
+      CallBackURL: buildWebhookUrl('pull', cfg.environment, cfg.callbackBaseUrl),
     };
     const response = await darajaPost(cfg, 'PULL', '/pulltransactions/v1/register', payload);
     return { cfg, payload, response };
@@ -674,8 +871,8 @@ export const darajaClient = {
       PartyA: input.partyA?.trim() || cfg.shortcode,
       IdentifierType: input.identifierType ?? '4',
       Remarks: (input.remarks || 'Treasury balance check').slice(0, 100),
-      QueueTimeOutURL: buildWebhookUrl('balance/timeout', cfg.environment),
-      ResultURL: buildWebhookUrl('balance/result', cfg.environment),
+      QueueTimeOutURL: buildWebhookUrl('balance/timeout', cfg.environment, cfg.callbackBaseUrl),
+      ResultURL: buildWebhookUrl('balance/result', cfg.environment, cfg.callbackBaseUrl),
     };
     const response = await darajaPost(cfg, 'BALANCE', '/mpesa/accountbalance/v1/query', payload);
     return { cfg, payload: redactSensitiveRequest(payload), response };
@@ -686,6 +883,7 @@ export const darajaClient = {
     transactionId: string;
     amount: number;
     receiverParty?: string;
+    recieverIdentifierType?: '11' | '4' | '2' | '1';
     remarks: string;
     occasion?: string;
   }) {
@@ -704,11 +902,11 @@ export const darajaClient = {
       SecurityCredential: securityCredential,
       CommandID: 'TransactionReversal',
       TransactionID: input.transactionId.trim(),
-      Amount: Math.round(input.amount),
+      Amount: Number(input.amount.toFixed(2)),
       ReceiverParty: input.receiverParty?.trim() || cfg.shortcode,
-      RecieverIdentifierType: '11',
-      ResultURL: buildWebhookUrl('reversal/result', cfg.environment),
-      QueueTimeOutURL: buildWebhookUrl('reversal/timeout', cfg.environment),
+      RecieverIdentifierType: input.recieverIdentifierType ?? '11',
+      ResultURL: buildWebhookUrl('reversal/result', cfg.environment, cfg.callbackBaseUrl),
+      QueueTimeOutURL: buildWebhookUrl('reversal/timeout', cfg.environment, cfg.callbackBaseUrl),
       Remarks: input.remarks.slice(0, 100),
       Occasion: (input.occasion || 'Reversal').slice(0, 100),
     };
@@ -734,7 +932,7 @@ export const darajaClient = {
       email: input.email.trim(),
       officialContact: normalizeKenyanPhone(input.officialContact),
       sendReminders: input.sendReminders,
-      callbackurl: buildWebhookUrl('bill-manager', cfg.environment),
+      callbackurl: buildWebhookUrl('bill-manager', cfg.environment, cfg.callbackBaseUrl),
     };
     if (input.logo?.trim()) {
       payload['logo'] = input.logo.trim();
